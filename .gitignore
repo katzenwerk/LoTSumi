@@ -1,0 +1,10 @@
+node_modules/
+_site/
+# Never commit recordings or other large test media.
+*.ts
+*.m2ts
+*.mts
+*.mp4
+*.tsv
+*.log
+.DS_Store

@@ -1,0 +1,606 @@
+# LoTSumi
+
+日本の地上デジタル放送（地デジ）の録画と LIVE を、ブラウザ上で直接再生する組み込み用ライブラリです。
+
+MPEG-2 Video と AAC を含む MPEG-TS を、FFmpeg WASM でソフトウェア復号し、WebGL2 で描画します。
+
+完成した再生アプリケーションではなく、Chinachu のような録画管理・視聴アプリケーションに組み込むためのライブラリです。`demo/` には、利用方法を示すサンプルを用意しています。
+
+## デモ
+
+GitHub Pages で公開すると、ブラウザだけで試せます（公開先: `https://katzenwerk.github.io/LoTSumi/`。公開手順は [.github/workflows/pages.yml](.github/workflows/pages.yml)）。
+
+- 手元の TS ファイルを選ぶか、ページにドロップすると、その端末のブラウザ内だけで再生します。ファイルはアップロードされません。
+- 録画のファイルは、このリポジトリに含まれません。
+- 特別な HTTP ヘッダーは不要です（SharedArrayBuffer を使用していません）。
+- 同一オリジンの TS URL も指定できます。この場合は、Range 要求に対応したサーバーが必要です（下記「デモの起動」）。
+
+## 背景と目的
+
+地デジの映像は、再生環境や映像ソースによって、映像が乱れるなど正常に再生できない場合があります。FFmpeg でトランスコードすることで、こうした問題を回避できる場合がありますが、サーバー側に処理負荷がかかります。
+
+LoTSumi は、FFmpeg による映像・音声の復号と映像の描画を端末側（ブラウザ）で行うことで、サーバー側でのトランスコードを不要にするものです。
+
+主な目的は、サーバーの負担を減らすことです。FFmpeg でトランスコードした場合と同等の再生品質を目指していますが、同一の品質を保証するものではありません。
+
+処理負荷はサーバーから端末へ移ります。再生できる端末の目安は、[端末性能](#端末性能)を参照してください。
+
+## 主な特徴
+
+- サーバー側でのトランスコードが不要。
+- FFmpeg WASM による MPEG-2 Video・AAC の直接復号。
+- ブラウザ標準の映像デコーダーや端末のハードウェアデコーダーに依存しない再生方式。
+- WebGL2 を利用した映像描画とインターレース解除（Bob）。
+- 録画と LIVE の両方に対応。
+- 録画のシーク、音声トラックの切り替え、左右音声の切り替えに対応。
+- ARIB 字幕・文字スーパーのデータと同期時刻を提供。
+- SharedArrayBuffer を使用せず、COOP/COEP の設定が不要。
+- 特定の録画管理アプリケーションや配信システムに依存しない構成。
+
+## 依存関係
+
+LoTSumi は JavaScript と FFmpeg WASM で構成されています。再生コアは外部の JavaScript ライブラリやフレームワークを必要としません。
+
+| ライブラリ・ツール | バージョン | 用途 |
+| --- | --- | --- |
+| FFmpeg | 7.1.5 | MPEG-TS の分離、映像・音声の復号、音声の変換。WASM として同梱 |
+| aribb24.js | 2.0.25 | デモでの ARIB 字幕・文字スーパーの描画 |
+| Emscripten | 4.0.23 | FFmpeg WASM のビルド時のみ使用 |
+
+FFmpeg は WASM として同梱しているため、サーバーや端末に別途インストールする必要はありません。
+
+aribb24.js はデモで使用しており、再生コアは依存していません。
+
+Node.js は、手元でデモを開くための小さな HTTP サーバー（`tools/serve.mjs`、外部パッケージなし）を起動する際の選択肢であり、ライブラリ自体の実行には必要ありません。
+
+Chinachu や Mirakurun などの特定のシステムにも依存しません。動作条件を満たす HTTP(S) サーバーから MPEG-TS を取得できれば利用できます。
+
+## 動作条件
+
+### ブラウザ
+
+以下の機能に対応している必要があります。
+
+- WebAssembly
+- Web Worker
+- Fetch API（ストリーム読み取り）
+- WebGL2
+- Web Audio API
+
+これらの機能に対応していない古いブラウザは対象外です。
+
+音声の開始には、クリックやタップなどの利用者の操作が必要です。
+
+SharedArrayBuffer、AudioWorklet、WebCodecs は使用しません。このため、COOP/COEP の設定は不要です。
+
+FFmpeg WASM は、マルチスレッドと SIMD を無効にしてビルドしています。
+
+ページが非表示になると、再生を一時停止します。
+
+### サーバー
+
+- ライブラリ一式と MPEG-TS を HTTP(S) で配信できること。
+- MPEG-TS は、再生ページと同じオリジンの URL で配信すること。
+- 録画の配信では、バイト Range リクエストに対応すること。
+- Range リクエストに対して、正しい `Content-Range` と総ファイルサイズを含む HTTP 206 レスポンスを、非圧縮の本文で返すこと。
+- LIVE の配信では、連続した MPEG-TS のレスポンスを返すこと。
+
+サーバー側での映像・音声のトランスコードは不要です。ただし、元の MPEG-TS を配信するための通信帯域が必要です。
+
+## 対応形式と制約
+
+### 対応
+
+- MPEG-2 Video と AAC（AAC LATM を含む）を含む MPEG-TS。
+- 8 bit の YUV 4:2:0、4:2:2、4:4:4。
+- 最大 1920×1088 の映像。
+- プログレッシブ映像。
+- インターレース映像の Bob 相当の描画。
+- 録画の再生、シーク、音声 PID の切り替え。
+- LIVE の再生。
+- ARIB 字幕・文字スーパーのデータ取得。
+
+インターレース映像は、フレームのフィールド順に従って、2 フィールドをそれぞれ描画します。
+
+自動逆テレシネにも実験的に対応しています。
+
+### 非対応
+
+- MPEG-2 Video 以外の映像（H.264 など）。
+- AAC 以外の音声。
+- 8 bit 以外の映像。
+- 1920×1088 を超える映像。
+- 認証情報を埋め込んだ URL。
+- リダイレクトを伴う URL。
+- 再生ページと異なるオリジンの URL。
+
+### LIVE の制約
+
+LIVE には、総再生時間とシークがありません。
+
+一時停止から再開する場合は、新しい接続を開きます。
+
+音声は既定の PID を使用します。ステレオ音声の場合は、左右のチャンネルを切り替えられます。
+
+## 組み込み方
+
+ライブラリ一式を HTTP(S) で配信します。
+
+ページには映像を描画する `canvas` 要素と、再生・終了のボタンを用意します。
+
+再生はクリックやタップなど、利用者の操作から開始してください。再生のたびに新しいインスタンスを使用します。
+
+```js
+import { DirectPlayback } from './index.js';
+
+let player;
+
+document.getElementById('start').addEventListener('click', async () => {
+    if (player) return;
+
+    try {
+        player = new DirectPlayback(document.getElementById('picture'));
+
+        player.addEventListener('error', event => {
+            console.error(event.detail.error);
+        });
+
+        player.load('/sample.ts');
+        await player.play();
+    } catch (error) {
+        console.error(error);
+        player?.destroy();
+        player = undefined;
+    }
+});
+
+const stop = () => {
+    player?.destroy();
+    player = undefined;
+};
+
+document.getElementById('stop').addEventListener('click', stop);
+window.addEventListener('pagehide', stop);
+```
+
+LIVE の場合は、`load()` の代わりに `loadLive()` を使用します。
+
+```js
+player.loadLive(url);
+await player.play();
+```
+
+再生コントロール、番組情報、全画面表示などの UI は、組み込み先のアプリケーションで実装してください。
+
+## API
+
+入口は `DirectPlayback` です。`EventTarget` を継承しています。
+
+### インスタンスの生成
+
+```js
+new DirectPlayback(canvas, {
+    inverseTelecine: false
+});
+```
+
+`inverseTelecine` は自動逆テレシネを有効にするオプションです。既定では無効です。
+
+### 入力と再生操作
+
+| API | 内容 |
+| --- | --- |
+| `load(url, startSeconds?)` | 録画の読み込み。開始位置を秒単位で指定可能 |
+| `loadLive(url)` | LIVE の読み込み |
+| `play()` | 再生 |
+| `pause()` | 一時停止 |
+| `seek(seconds, audioPid?)` | 再生位置の変更。録画のみ。受け付けたかどうかを真偽値で返す |
+| `destroy()` | 再生の終了とリソースの解放。Worker の終了待ちがある場合は Promise を返す |
+
+### 再生状態
+
+| プロパティ | 内容 |
+| --- | --- |
+| `paused` | 一時停止状態 |
+| `ended` | 再生終了状態 |
+| `currentTime` | 現在の再生位置 |
+| `duration` | 録画の総再生時間。判明するまでは `NaN` |
+| `videoWidth` | 映像の幅 |
+| `videoHeight` | 映像の高さ |
+| `aspect` | 表示アスペクト比 |
+
+### 音声
+
+| API・プロパティ | 内容 |
+| --- | --- |
+| `setVolume(volume, muted)` | 音量（0〜1）とミュートの設定 |
+| `audioTracks` | 音声トラックの一覧（`pid`、`language`、`selected`） |
+| `audioChannels` | 音声のチャンネル数 |
+| `channelMode` | 音声チャンネルの設定（`both`、`left`、`right`） |
+
+録画の音声トラックは、`seek(currentTime, pid)` で変更します。
+
+### 描画
+
+| API・プロパティ | 内容 |
+| --- | --- |
+| `renderingMode` | 現在の描画方式 |
+| `setInverseTelecine(enabled)` | 自動逆テレシネの有効・無効 |
+
+`renderingMode` は以下のいずれかを返します。
+
+- `null`：描画開始前
+- `progressive`：通常描画
+- `bob`：Bob によるインターレース解除
+- `inverse-telecine`：逆テレシネ
+
+### ARIB 字幕・文字スーパー
+
+| イベント・プロパティ | 内容 |
+| --- | --- |
+| `private_stream_1` | 字幕・文字スーパーなどのデータを通知するイベント |
+| `detail.data` | データ本体（ArrayBuffer） |
+| `detail.pts` | データの PTS（秒） |
+| `captionTime` | 字幕などの表示に使用する同期時計 |
+
+LoTSumi 自体は、字幕・文字スーパーを描画しません。
+
+データと同期時刻を提供するため、描画は組み込み先で実装してください。
+
+デモでは aribb24.js を使用しています。接続例は [demo/captions.js](demo/captions.js) を参照してください。
+
+### イベント
+
+| イベント | 内容 |
+| --- | --- |
+| `play` | 再生開始操作 |
+| `playing` | 再生中 |
+| `pause` | 一時停止 |
+| `seeking` | シーク開始 |
+| `seeked` | シーク完了 |
+| `timeupdate` | 再生位置の更新 |
+| `durationchange` | 総再生時間の変更 |
+| `resize` | 映像サイズの変更 |
+| `audiotracks` | 音声トラック情報 |
+| `audiochannels` | 音声チャンネル情報 |
+| `renderingmodechange` | 描画方式の変更 |
+| `ended` | 再生終了 |
+| `status` | 状態通知（`detail` は文字列） |
+| `error` | エラー通知（`detail.error`） |
+
+## 端末性能
+
+映像・音声の復号をブラウザ上のソフトウェアで行うため、再生性能は端末の処理性能に依存します。
+
+ハードウェアデコーダーは使用しませんが、映像の描画、YUV から RGB への変換、Bob によるインターレース解除には WebGL2 を使用します。
+
+### 動作確認済み端末
+
+以下は筆者の環境での動作確認結果です。
+
+Android 端末については、十分な動作検証を行えていません。
+
+| 端末 | 1440×1080i | 1920×1080i | 1280×720p | 備考 |
+| --- | --- | --- | --- | --- |
+| iPhone 16 Plus | 再生可 | 再生可 | 未確認 | iOS 27.2 |
+| iPhone SE（第2世代） | 再生可 | 再生可 | 未確認 | iOS 18.5 |
+| iPad Air（第1世代） | 対象外 | 対象外 | 対象外 | 古い Safari のため |
+
+再生可否は、ブラウザのバージョン、端末の処理性能、映像ソースなどによって異なります。
+
+上記は再生可否の確認結果であり、CPU 使用率、フレームレート、消費電力などの定量的な性能評価は未実施です。
+
+### 主な処理負荷
+
+主な処理負荷は、次の3段階に分けられます。
+
+1. **MPEG-2 の復号**
+
+   単一の Worker で、デマルチプレクス、映像と音声の復号をまとめて処理します。
+
+   FFmpeg WASM は、SIMD、アセンブラ最適化、マルチスレッドを無効にした構成です。現時点では、MPEG-2 の復号が主な負荷になると考えています。
+
+2. **YUV データの転送**
+
+   復号した各フレームの Y、U、V の3面を Worker からメインスレッドへ渡し、WebGL のテクスチャに転送します。
+
+   映像の解像度が大きくなるほど、転送量は増加します。
+
+3. **映像の描画**
+
+   インターレース映像の Bob 描画では、1フレームにつき2回の描画を行います。
+
+   自動逆テレシネを有効にした場合は、フレームの標本化と判定処理がメインスレッドに加わります。
+
+### メモリ管理
+
+主なメモリ上限は以下のとおりです。
+
+| 項目 | 上限 |
+| --- | --- |
+| WASM ヒープ | 初期 48 MiB、最大 128 MiB |
+| 圧縮映像の待機データ | 最大 16 MiB |
+| 復号後の YUV フレーム | 最大15枚、かつ 46 MiB |
+
+これらは各領域の上限であり、ブラウザ全体のメモリ使用量を示すものではありません。
+
+## デモの起動
+
+`demo/` には、LoTSumi の利用方法と動作を確認するためのサンプルを用意しています。
+
+最も簡単なのは、上の「デモ」にある GitHub Pages のページを開き、手元の TS ファイルを選ぶ方法です。サーバーを用意する必要はありません。
+
+手元でデモを開く場合は、このリポジトリのルートディレクトリで、Node.js 付属のみで動く小さなサーバーを起動します。
+
+```sh
+node tools/serve.mjs
+```
+
+PC のブラウザで [デモを開く](http://127.0.0.1:8080/demo/) を選択してください。ポートは `--port`、公開するアドレスは `--host` で変えられます。
+
+このサーバーはバイト Range に対応しています（`python3 -m http.server` は Range に対応しないため、URL を指定した再生が失敗します）。
+
+デモでは、TS ファイルを選ぶか、TS の URL を入力し、録画または LIVE を選択して再生します。ファイルを選ぶ場合、サーバーは TS を配信しません。
+
+### 録画ファイルの再生
+
+手元の TS ファイルは、ページでファイルを選べば再生できます。URL で再生する場合は、利用者が用意した TS ファイルを HTTP サーバーの配信ルートに置きます。
+
+例えば、`sample.ts` を配置した場合は、デモの TS URL 欄に以下を入力します。
+
+```text
+/sample.ts
+```
+
+録画ファイルは同梱していません。
+
+### スマートフォンなどでの動作確認
+
+信頼できる LAN 内で、起動コマンドを `node tools/serve.mjs --host <PCのLANアドレス>` に置き換えます。
+
+スマートフォンなどの端末から、以下の URL を開いてください。
+
+```text
+http://<PCのLANアドレス>:8080/demo/
+```
+
+### LIVE の再生
+
+LIVE の再生には、デモと同じオリジンで連続した MPEG-TS を配信するエンドポイントが必要です。
+
+必要に応じて、既存の配信サーバーでデモと TS を同じホスト・ポートにまとめてください。
+
+静的 HTTP サーバーを起動するだけでは、LIVE 配信は開始されません。
+
+### 別ポートの TS 配信を PC で使う
+
+デモと TS 配信のポートが異なる場合は、PC 上のデモサーバーを転送付きで起動できます。
+
+以下の配信元は、実際のホスト・ポートに置き換えてください。
+
+```sh
+node tools/serve.mjs --proxy http://127.0.0.1:20772
+```
+
+[デモ](http://127.0.0.1:8080/demo/) の TS URL 欄には、配信元 URL のパスを入力します。
+
+Chinachu の場合の入力例：
+
+```text
+/api/recorded/RECORDING_ID/file.m2ts
+```
+
+デモサーバーが、ルート以下にないパスを `--proxy` の配信元へ転送することで、ブラウザから同じオリジンで TS を取得できます。
+
+録画を再生する場合は、転送先が Range リクエストに対応し、デモサーバーを経由しても正しい Range 応答が返る必要があります。
+
+この起動例は PC のループバックに限定しています。
+
+## 性能計測
+
+デモには、処理を段階ごとに分けて負荷を確認するための計測モードがあります。
+
+[デモの起動](#デモの起動)と同じ手順で HTTP サーバーを起動し、デモの URL に `?mode=...` を付けて開きます。
+
+計測モードでは、通常の再生の代わりに計測を行います。音声は出力せず、`render` 以外では映像も表示しません。
+
+### 計測モード
+
+| URL パラメータ | 処理の範囲 |
+| --- | --- |
+| `?mode=audio` | HTTP 取得、デマルチプレクス、AAC の復号 |
+| `?mode=decode` | 上記に MPEG-2 の復号を追加。復号した映像は WASM 内で破棄 |
+| `?mode=transfer` | 上記に YUV のコピーとメインスレッドへの転送を追加 |
+| `?mode=render` | 上記に WebGL へのアップロードと描画を追加 |
+| `&stats=0` | 計測値の集計と表示を停止。計測自体の影響を確認するためのオプション |
+
+例えば、MPEG-2 の復号性能を確認する場合は、以下の URL でデモを開きます。
+
+```text
+http://127.0.0.1:8080/demo/?mode=decode
+```
+
+### 負荷の切り分け
+
+隣り合う計測モードの差から、追加した処理による負荷を推定できます。
+
+| 比較するモード | 確認する処理負荷 |
+| --- | --- |
+| `decode` と `audio` | MPEG-2 の復号 |
+| `transfer` と `decode` | YUV のコピーと転送 |
+| `render` と `transfer` | WebGL への転送と描画 |
+
+計測モード間で処理のタイミングなども変化する可能性があるため、差分は個々の処理負荷の目安として扱ってください。
+
+### 計測項目
+
+| 項目 | 内容 |
+| --- | --- |
+| 音声枯渇 | 復号した音声が再生位置に間に合わなかった回数と合計時間 |
+| 音声先行量 | 復号済みで未再生の音声の長さの最小値 |
+| Worker 処理中 | Worker への要求から応答までの時間の割合。TS の待ち時間を含む |
+| コーデック処理時間 | 音声・映像のコーデック呼び出し時間と、1枚あたりの平均 |
+| 受信映像 | 映像の PTS 間隔の平均と最大、50 ms を超えた回数 |
+| 提示推定 | 音声に合わせて映像を表示した場合の毎秒の推定枚数と、省略した枚数 |
+| WebGL 描画 | JavaScript 側の描画呼び出し時間の平均 |
+
+受信映像と提示推定は `transfer` と `render` で確認できます。
+
+29.97fps の映像では、PTS 間隔は約 33.4 ms です。
+
+WebGL 描画の計測は `render` のみで、GPU 側の処理完了までの時間は含みません。
+
+### 計測上の制約
+
+計測モードは、実際の再生とは以下の点が異なります。
+
+- 音声は実際には出力せず、再生時計をシミュレーションします。
+- 音声デバイスの遅延や、画面の更新との同期は反映されません。
+- `render` はインターレース映像でも1フレームにつき1回だけ描画します。Bob の2回目の描画は行いません。
+- 自動逆テレシネの処理は含まれません。
+- ページが非表示になると、計測を停止します。
+
+比較する場合は、同じ録画の同じ区間を、同じ端末・同じ LAN で計測してください。
+
+発熱や操作の応答性については、計測値とは別に実際の端末で確認してください。
+
+計測モードは処理負荷の切り分けを目的としており、通常再生時の性能を直接保証するものではありません。
+
+## 仕組み
+
+LoTSumi は、MPEG-TS の取得から映像・音声の復号、描画までをブラウザ内で処理します。
+
+```mermaid
+flowchart TD
+    A["HTTP(S) サーバー"] -->|"MPEG-TS"| B["Web Worker"]
+    B --> C["FFmpeg WASM"]
+    C --> D["MPEG-2 Video 復号"]
+    C --> E["AAC 復号"]
+    D -->|"YUV"| F["WebGL2"]
+    E -->|"PCM"| G["Web Audio"]
+    F --> H["映像表示"]
+    G --> I["音声出力"]
+    G -. "再生時計・同期" .-> F
+```
+
+### 主な構成
+
+| ファイル | 役割 |
+| --- | --- |
+| [engine/decode-worker.js](engine/decode-worker.js) | HTTP 取得、デマルチプレクス、映像・音声の復号を単一の Worker で処理 |
+| [engine/decoder.c](engine/decoder.c) | FFmpeg の libavformat にカスタム AVIO を渡し、同一番組から MPEG-2 Video と AAC の最初の組を選択 |
+| [engine/video.js](engine/video.js) | WebGL2 による映像描画、YUV から RGB への変換、フィールド順に沿った Bob 補間、SAR の反映 |
+| [engine/playback.js](engine/playback.js) | Web Audio による PCM の連続再生、音声時計を基準とした映像の同期 |
+
+映像は PTS に従って提示し、再生位置に対して遅れた映像は省略します。
+
+YUV から RGB への変換と Bob 補間は GPU 側で処理します。
+
+録画と LIVE は、Worker と再生コアを共用しています。
+
+### 自動逆テレシネ（実験）
+
+放送には、film 素材（23.976fps）を 29.97i に焼き込んだ「ハードテレシネ」の番組があり、そのまま Bob で表示すると動きが粗く見えます。`?ivtc=1`（デモ）または `inverseTelecine` で有効にすると、映像の中身から 2:3 の周期を推定し、元の 24 コマに戻して表示することを試みます。
+
+現在は、おおよそ次のような方針で試験しています。
+
+- フィールドの繰り返しが同じ位相で複数回見えたときだけ、周期を採用する。繰り返しが見えないことでは、候補を取り消さない。
+- 周期を採用している間も、織り込んだ絵に縞が 2 枚続けて出たら解除する。
+- 周期が決まらない間は、従来どおり Bob にする。
+- 映像から判定できない素材では、無理に採用しない。
+
+判定に誤りがありうる実験的な機能です。素材によっては採用されず、Bob のままになります。設計の詳細、数値の根拠、既知の限界は [docs/ivtc-spec.md](docs/ivtc-spec.md) にあり、評価には [tools/telecine-eval](tools/telecine-eval) を使っています。
+
+設計にあたって、VLC の逆テレシネ処理の考え方を参照しています（コードは写していません）。実装は仕様書から書き起こし、しきい値は自前の測定で決めています。
+
+## ビルド
+
+通常の利用では、同梱している FFmpeg WASM を使用するため、ビルドは不要です。
+
+### FFmpeg WASM の構成
+
+`engine/decoder.wasm` は、FFmpeg 7.1.5 を Emscripten 4.0.23 でビルドし、C のラッパーと静的リンクしたものです。
+
+使用する機能は以下に絞っています。
+
+- MPEG-TS のデマルチプレクサー（mpegts）
+- MPEG-2 Video デコーダー
+- AAC デコーダー
+- 対応するパーサー
+- 音声変換（swresample）
+
+GPL、version3、nonfree、エンコーダー、ネットワーク、マルチスレッド、SIMD は無効にしています。
+
+### 再ビルド
+
+ビルドに関する情報は、以下のファイルを参照してください。
+
+| ファイル | 内容 |
+| --- | --- |
+| [engine/BUILD.txt](engine/BUILD.txt) | ビルド設定、ハッシュ、リンクフラグ |
+| [engine/build.sh](engine/build.sh) | ビルドスクリプト |
+| [engine/decoder.c](engine/decoder.c) | FFmpeg を利用する C のラッパー |
+
+再ビルドには Emscripten 4.0.23 が必要です。
+
+```sh
+./engine/build.sh
+```
+
+以下の環境変数でビルド環境を指定できます。
+
+| 環境変数 | 内容 |
+| --- | --- |
+| `LOTSUMI_FFMPEG_BUILD_ROOT` | ビルド用作業ディレクトリ。既定は `~/lotsumi-ffmpeg-build` |
+| `JOBS` | ビルド時の並列処理数 |
+
+## ライセンス
+
+### LoTSumi
+
+LoTSumi 自身のコード（JavaScript、`engine/decoder.c`、ビルドスクリプト、ツール、ドキュメント）は [MIT License](LICENSE) です。
+
+ただし、`engine/decoder.wasm` には FFmpeg（LGPL 2.1 以降）が含まれるため、MIT ではなく LGPL の条件で配布します。MIT は、FFmpeg の部分には及びません。借りているものは、それぞれ元のライセンスのままです。ファイルごとの区分は [docs/licenses.md](docs/licenses.md)、一覧は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあります。
+
+### FFmpeg
+
+`engine/decoder.wasm` は、[FFmpeg](https://ffmpeg.org/) 7.1.5 のライブラリを静的リンクして作成しています。
+
+FFmpeg は GNU Lesser General Public License version 2.1 or later（LGPL 2.1 以降）で提供されています。
+
+ライセンスの全文は [engine/COPYING.LGPLv2.1](engine/COPYING.LGPLv2.1) を参照してください。
+
+### Emscripten
+
+FFmpeg WASM のビルドには Emscripten 4.0.23 を使用しています。
+
+関連する通知は [engine/NOTICE.emscripten.txt](engine/NOTICE.emscripten.txt) を参照してください。
+
+### aribb24.js
+
+デモに同梱している aribb24.js 2.0.25 は、[monyone/aribb24.js](https://github.com/monyone/aribb24.js) のものです。
+
+ライセンスは [MIT License](demo/vendor/LICENSE.aribb24) です。
+
+### FFmpeg WASM の配布・再配布
+
+`decoder.wasm` は、GPL を有効にせず（`--disable-gpl --disable-version3 --disable-nonfree`）構成した FFmpeg 7.1.5 を含み、LGPL 2.1 以降のまま配布します。FFmpeg のソースには変更を加えていません。
+
+含まれる部品、FFmpeg のソースの入手先と SHA-256、ビルドの手順（`engine/build.sh`、`engine/BUILD.txt`、`engine/decoder.c`）、再ビルドの確認方法は、[docs/licenses.md](docs/licenses.md) にまとめています。ライセンス文書は [engine/COPYING.LGPLv2.1](engine/COPYING.LGPLv2.1)、[engine/NOTICE.emscripten.txt](engine/NOTICE.emscripten.txt)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあり、デモの公開物にも含まれます。
+
+Web アプリケーションに組み込んで配信する場合も、FFmpeg の利用表示、ライセンス文書の同梱またはリンク、対応するソースの入手先の提示など、適用される条件を確認してください。
+
+参考：
+
+- [FFmpeg License and Legal Considerations](https://ffmpeg.org/legal.html)
+- [GNU Lesser General Public License version 2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)
+
+## 状況と既知の制約
+
+- 自動逆テレシネは実験的な機能です。検出後、映像ソースによっては Bob などの描画方式に戻る場合があります。
+- 端末ごとの定量的な性能評価は未実施です。
+- Android 端末など、十分に動作検証できていない環境があります。
+- 処理性能の低い端末では、映像や音声の処理が実時間に間に合わない場合があります。
+- 録画の再生位置の探索には、有効な映像の PTS が必要です。
+- 別の環境で `engine/build.sh` を実行し、同梱の `decoder.wasm` と同じ SHA-256 になるかは、未確認です（[docs/licenses.md](docs/licenses.md)）。
+

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ja">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>LoTSumi デモ</title>
+    <link rel="stylesheet" href="./player.css">
+    <script type="module" src="./player.js"></script>
+</head>
+<body>
+<main>
+    <h1>LoTSumi</h1>
+    <form id="source-form">
+        <label id="file-control">TSファイル（この端末で再生。アップロードしません）
+            <input id="file" type="file" accept=".ts,.m2ts,.mts,video/mp2t">
+        </label>
+        <label>または TS URL（同一オリジン）
+            <input id="source" type="text" inputmode="url" placeholder="/sample.ts" spellcheck="false">
+        </label>
+        <label>入力
+            <select id="mode">
+                <option value="recorded">録画済みTS</option>
+                <option value="live">LIVE</option>
+            </select>
+        </label>
+        <button type="submit">開いて再生</button>
+    </form>
+    <section id="player" aria-label="TSプレイヤー">
+        <div id="picture"><canvas aria-label="TS映像"></canvas></div>
+        <div class="transport">
+            <div id="seek-controls" hidden>
+                <input id="timeline" type="range" min="0" max="0" step="0.1" aria-label="再生位置" disabled>
+                <output id="time">0:00 / --:--</output>
+            </div>
+            <div class="controls">
+                <button id="back" type="button" hidden>−15秒</button>
+                <button id="play" type="button" disabled>再生</button>
+                <button id="forward" type="button" hidden>＋15秒</button>
+                <button id="stop" type="button" disabled>終了</button>
+                <button id="mute" type="button" aria-pressed="false">ミュート</button>
+                <label>音量 <input id="volume" type="range" min="0" max="1" step="0.01" value="1"></label>
+                <label id="track-control" hidden>音声トラック <select id="track"></select></label>
+                <label id="channel-control" hidden>音声チャンネル
+                    <select id="channel">
+                        <option value="both">両音声</option>
+                        <option value="left">左（主）</option>
+                        <option value="right">右（副）</option>
+                    </select>
+                </label>
+                <label><input id="captions" type="checkbox" checked> 字幕</label>
+                <label><input id="inverse-telecine" type="checkbox" autocomplete="off"> 自動逆テレシネ（実験的）</label>
+                <button id="fullscreen" type="button" aria-pressed="false">全画面</button>
+            </div>
+            <p>描画方式 <output id="rendering-mode">—</output></p>
+            <pre id="telecine-diagnostics" hidden></pre>
+            <pre id="telecine-log" hidden aria-label="逆テレシネの記録"></pre>
+            <button id="copy-diagnostics" type="button" hidden>診断とログをコピー</button>
+            <button id="save-diagnostics" type="button" hidden>ログを保存</button>
+            <p id="status" role="status"></p>
+        </div>
+    </section>
+    <pre id="stats" hidden></pre>
+    <footer class="notices">
+        <p>このデモは FFmpeg 7.1.5（LGPL 2.1 以降）を WebAssembly にしたものを使用しています。
+            <a href="../docs/licenses.md">ライセンスとソース</a> ·
+            <a href="../THIRD_PARTY_NOTICES.md">第三者の通知</a> ·
+            <a href="../engine/COPYING.LGPLv2.1">LGPL 2.1</a> ·
+            <a href="../LICENSE">LICENSE (MIT)</a></p>
+    </footer>
+</main>
+</body>
+</html>

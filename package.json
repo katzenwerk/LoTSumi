@@ -1,0 +1,14 @@
+{
+  "name": "lotsumi",
+  "version": "0.1.0",
+  "description": "In-browser MPEG-2 TS playback (FFmpeg WASM decode, WebGL2 render) for Japanese digital broadcast recordings",
+  "type": "module",
+  "main": "index.js",
+  "author": "katzenwerk",
+  "license": "MIT AND LGPL-2.1-or-later",
+  "private": true,
+  "scripts": {
+    "check": "for f in index.js engine/*.js demo/*.js tools/telecine-eval/*.mjs; do node --check \"$f\" || exit 1; done",
+    "build:pages": "tools/build-pages.sh _site"
+  }
+}
