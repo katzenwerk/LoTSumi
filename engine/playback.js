@@ -66,6 +66,7 @@ export class DirectPlayback extends EventTarget {
     get renderingMode() { return this.#renderingMode; }
     // Why inverse telecine locks end; undefined unless telecineDiagnostics was set.
     get telecineDiagnostics() { return this.#cadence?.diagnostics; }
+    get chasing() { return Boolean(this.chaseStatusUrl); }
     get hasPosition() { return Boolean(this.anchor) || this.lastPts !== undefined; }
     get captionTime() { return this.positioning ? this.captionStart : this.clockPts; }
 
@@ -86,8 +87,14 @@ export class DirectPlayback extends EventTarget {
     }
 
     // `source` is a URL string or a File/Blob chosen by the user.
-    load(source, startSeconds) {
+    // `chaseStatusUrl` plays a recording that is still being written (chase
+    // playback): the URL answers {size, complete, identity, recordingStart},
+    // and the source then serves finite byte ranges of the growing file.
+    load(source, startSeconds, {chaseStatusUrl} = {}) {
+        if (chaseStatusUrl && source instanceof Blob) throw new Error('選択したファイルは追っかけ再生できません。');
         this.url = source instanceof Blob ? source : new URL(source, document.baseURI).href;
+        this.chaseStatusUrl = chaseStatusUrl ? new URL(chaseStatusUrl, document.baseURI).href : undefined;
+        this.chase = this.chaseStatusUrl ? {phase: 'reading', size: 0, complete: false} : undefined;
         this.live = false;
         this.pendingStart = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : 0;
         this.#startSegment(0);
@@ -95,6 +102,7 @@ export class DirectPlayback extends EventTarget {
 
     loadLive(url) {
         this.url = new URL(url, document.baseURI).href;
+        this.chaseStatusUrl = this.chase = undefined;
         this.live = true;
     }
 
@@ -225,7 +233,7 @@ export class DirectPlayback extends EventTarget {
             worker.onerror = event => this.#fail(new Error(event.message || 'デコード Worker を実行できませんでした。'));
             worker.onmessageerror = () => this.#fail(new Error('デコード Worker の応答を読み取れませんでした。'));
             worker.postMessage({type: 'start', source: this.url, timeline: this.timeline, time,
-                audioPid: this.live ? undefined : this.audioPid, live: this.live});
+                audioPid: this.live ? undefined : this.audioPid, live: this.live, chase: this.chaseStatusUrl});
         } catch (error) {
             this.#fail(error);
         }
@@ -236,6 +244,14 @@ export class DirectPlayback extends EventTarget {
         case 'error':
             throw new Error(data.message);
         case 'timeline': {
+            if (this.timelineKnown && this.chasing) {
+                // A growing recording: only a longer timeline replaces the known one.
+                if (data.timeline && !(data.timeline.duration <= this.timeline?.duration)) {
+                    this.timeline = data.timeline;
+                    this.dispatchEvent(new Event('durationchange'));
+                }
+                break;
+            }
             this.timelineKnown = true;
             this.timeline = data.timeline;
             const start = this.pendingStart;
@@ -247,6 +263,16 @@ export class DirectPlayback extends EventTarget {
             }
             if (start > 0 && !this.timeline) throw new Error('録画の再生位置を取得できませんでした。');
             break;
+        }
+        case 'chase': {
+            // Later requests, including those of the next worker after a seek,
+            // stay pinned to the recording take the worker found.
+            if (data.sourceUrl) this.url = data.sourceUrl;
+            if (data.statusUrl) this.chaseStatusUrl = data.statusUrl;
+            const {phase, size, complete} = data;
+            this.chase = {phase, size, complete};
+            this.dispatchEvent(new CustomEvent('chase', {detail: {phase, size, complete}}));
+            return;
         }
         case 'ready':
             if (!this.live && !this.positioning && !this.pendingStart) clearTimeout(this.startTimer);

@@ -4,15 +4,22 @@ const PROBE_BYTES = 256 * 1024;
 const SEEK_PREROLL = 5;
 const PTS_PERIOD = 2 ** 33 / 90000;
 const MAX_TS_PACKET = 204;
+// Set by a worker that follows a recording still being written: a Range
+// response may then report a larger total than the one expected.
+let growingRange = false;
 
 function nearestPts(pts, reference) {
     return Number.isFinite(reference) ? pts + Math.round((reference - pts) / PTS_PERIOD) * PTS_PERIOD : pts;
 }
 
 // A local File or Blob is read with slice(); everything else is fetched.
+function totalMismatch(total, expectedTotal) {
+    return expectedTotal !== undefined && (growingRange ? total < expectedTotal : total !== expectedTotal);
+}
+
 async function readBlobRange(blob, signal, start, end, expectedTotal) {
     const total = blob.size;
-    if (expectedTotal !== undefined && total !== expectedTotal) {
+    if (totalMismatch(total, expectedTotal)) {
         throw new Error('選択したファイルのサイズが変わりました。');
     }
     signal.throwIfAborted();
@@ -38,7 +45,7 @@ async function fetchRange(url, signal, start, end, expectedTotal) {
     const encoding = response.headers.get('Content-Encoding');
     if (![first, last, total].every(Number.isSafeInteger) || first !== start ||
         last < first || last !== Math.min(end, total - 1) ||
-        (expectedTotal !== undefined && total !== expectedTotal) ||
+        totalMismatch(total, expectedTotal) ||
         (contentLength !== null && Number(contentLength) !== length) ||
         (encoding && encoding.toLowerCase() !== 'identity')) {
         response.body.cancel().catch(() => {});
@@ -110,6 +117,12 @@ async function measureTimeline(url, signal, total, pid) {
     }
     if (!head.length) return null;
     const origin = Math.min(...head.map(sample => nearestPts(sample.pts, head[0].pts)));
+    return measureTail(url, signal, total, pid, origin);
+}
+
+// The last video timestamp near `total`, as a timeline that starts at `origin`.
+// A growing recording is measured again with this as it gets longer.
+async function measureTail(url, signal, total, pid, origin) {
     let tail = [];
     for (let fromEnd = PROBE_BYTES; fromEnd <= 4 * PROBE_BYTES && !tail.length; fromEnd += PROBE_BYTES) {
         const byte = Math.max(0, total - fromEnd);

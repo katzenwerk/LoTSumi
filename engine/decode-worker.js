@@ -14,6 +14,12 @@ const AUDIO_EOF = 8;
 const VIDEO_EOF = 16;
 const VIDEO_PRESSURE = 32;
 const DEMUX_EOF = 64;
+// Chase playback: how often the recording status is asked, how long a
+// finished recording must stay the same size, and how long failures may last.
+const CHASE_POLL_MS = 2000;
+const CHASE_SETTLE_MS = 2000;
+const CHASE_STATUS_TIMEOUT_MS = 5000;
+const CHASE_GIVE_UP_MS = 30000;
 const pool = [];
 let stopped = false;
 let running = false;
@@ -36,6 +42,16 @@ let rangeTotal;
 let rangeRequest;
 let targetPts;
 let referencePts;
+// Chase state: the status URL, the last status and when trouble began.
+let chaseUrl;
+let chase;
+let chasePhase = 'reading';
+let chaseStatusFailedAt = 0;
+let chaseReadFailedAt = 0;
+let completeObservedAt = 0;
+let chaseTimeline;
+let measuring = false;
+let statusWaiters = [];
 const audioTracks = [];
 // Opt-in measurement mode ('audio', 'decode', 'transfer' or 'render') set by
 // the demo probe. It stays undefined in normal playback and changes nothing.
@@ -56,7 +72,7 @@ function readTs(destination, size) {
     const count = Math.min(size, chunk.length - offset);
     decoder.HEAPU8.set(chunk.subarray(offset, offset + count), destination);
     offset += count;
-    if (!rangeRequest && offset >= RANGE_PREFETCH_BYTES && rangeOffset < rangeTotal) requestRange();
+    if (!rangeRequest && offset >= RANGE_PREFETCH_BYTES && (chaseUrl || rangeOffset < rangeTotal)) requestRange();
     if (offset === chunk.length) {
         chunk = undefined;
         offset = 0;
@@ -235,6 +251,7 @@ function requestRange() {
 }
 
 async function readRange() {
+    if (chaseUrl) return readGrowingRange();
     if (rangeOffset === rangeTotal) return undefined;
     const start = rangeOffset;
     const end = Math.min(start + RANGE_BYTES - 1, (rangeTotal ?? Infinity) - 1);
@@ -244,6 +261,171 @@ async function readRange() {
     return data;
 }
 
+// Read the next block of a recording that is still being written. At its end
+// this waits for the file to grow, and returns nothing (end of file) only
+// once the recording has finished and its size has settled.
+async function readGrowingRange() {
+    for (;;) {
+        if (stopped) return undefined;
+        const size = chase?.size ?? 0;
+        if (chase && rangeOffset >= size && !chaseReadFailedAt && !chaseStatusFailedAt) {
+            if (chase.complete && completeObservedAt &&
+                performance.now() - completeObservedAt >= CHASE_SETTLE_MS) return undefined;
+            setChasePhase('waiting');
+        } else if (chase && rangeOffset < size && !chaseStatusFailedAt) {
+            try {
+                const start = rangeOffset;
+                // The server bounds each response; asking past the known size
+                // takes whatever has been written since the last status.
+                const {data, total} = await fetchRange(tsUrl, controller.signal, start,
+                    start + RANGE_BYTES - 1, size);
+                rangeOffset += data.length;
+                rangeTotal = total;
+                if (total > chase.size) {
+                    chase = {...chase, size: total};
+                    completeObservedAt = 0;
+                }
+                chaseReadFailedAt = 0;
+                setChasePhase('reading');
+                return data;
+            } catch (error) {
+                if (stopped || controller.signal.aborted) throw error;
+                chaseReadFailedAt ||= performance.now();
+                if (performance.now() - chaseReadFailedAt >= CHASE_GIVE_UP_MS) {
+                    throw new Error(`録画データに再接続できません: ${error.message || error}`);
+                }
+                setChasePhase('reconnecting');
+            }
+        }
+        await nextStatus();
+    }
+}
+
+function nextStatus() {
+    return new Promise(resolve => statusWaiters.push(resolve));
+}
+
+function setChasePhase(phase) {
+    if (chasePhase === phase) return;
+    chasePhase = phase;
+    postChase();
+}
+
+function postChase() {
+    if (stopped) return;
+    self.postMessage({type: 'chase', phase: chasePhase, size: chase?.size ?? 0,
+        complete: Boolean(chase?.complete), sourceUrl: tsUrl.href, statusUrl: chaseUrl.href});
+}
+
+async function fetchChaseStatus() {
+    const timeout = new AbortController();
+    const abort = () => timeout.abort();
+    controller.signal.addEventListener('abort', abort, {once: true});
+    const timer = setTimeout(abort, CHASE_STATUS_TIMEOUT_MS);
+    try {
+        const response = await fetch(chaseUrl, {signal: timeout.signal, mode: 'same-origin',
+            redirect: 'error', cache: 'no-store'});
+        if (!response.ok) throw new Error(`録画状態を取得できません (HTTP ${response.status})。`);
+        const state = await response.json();
+        if (!Number.isSafeInteger(state?.size) || state.size < 0 || typeof state.complete !== 'boolean' ||
+            typeof state.identity !== 'string' || !state.identity ||
+            !Number.isFinite(state.recordingStart) || state.recordingStart <= 0) {
+            throw new Error('録画状態の応答が不正です。');
+        }
+        return state;
+    } finally {
+        clearTimeout(timer);
+        controller.signal.removeEventListener('abort', abort);
+    }
+}
+
+// Ask for the recording status, pin the take it names, and widen the timeline.
+async function refreshChase() {
+    const next = await fetchChaseStatus();
+    if (chase && (next.identity !== chase.identity || next.recordingStart !== chase.recordingStart ||
+        next.size < chase.size)) {
+        throw new Error('再生中に録画ファイルが変わりました。');
+    }
+    if (!chase || next.size !== chase.size || !next.complete) completeObservedAt = 0;
+    if (next.complete && !completeObservedAt) completeObservedAt = performance.now();
+    // A Range response may already have seen more than this status reports.
+    chase = {...next, size: Math.max(next.size, chase?.size ?? 0)};
+    rangeTotal = Math.max(rangeTotal ?? 0, chase.size);
+    chaseStatusFailedAt = 0;
+    // Later requests must reach the same take, never a new file under the name.
+    for (const url of [tsUrl, chaseUrl]) {
+        url.searchParams.set('identity', next.identity);
+        url.searchParams.set('recordingStart', String(next.recordingStart));
+    }
+    if (chaseReadFailedAt) chasePhase = 'reconnecting';
+    else chasePhase = rangeOffset >= chase.size ? 'waiting' : 'reading';
+}
+
+function wakeReaders() {
+    const waiters = statusWaiters;
+    statusWaiters = [];
+    for (const resolve of waiters) resolve();
+}
+
+async function followChase() {
+    while (!stopped) {
+        try {
+            await refreshChase();
+            postChase();
+            void extendTimeline();
+        } catch (error) {
+            if (stopped || controller.signal.aborted) return;
+            chaseStatusFailedAt ||= performance.now();
+            chasePhase = 'reconnecting';
+            postChase();
+            if (performance.now() - chaseStatusFailedAt >= CHASE_GIVE_UP_MS) {
+                fatal(new Error(`録画状態を確認できません: ${error.message || error}`));
+                return;
+            }
+        }
+        wakeReaders();
+        await new Promise(resolve => setTimeout(resolve, CHASE_POLL_MS));
+    }
+    wakeReaders();
+}
+
+// Measure the end of the file again once it has grown, so duration and the
+// seekable range follow the recording. A failed measurement is tried later.
+async function extendTimeline() {
+    if (measuring || stopped || !decoder || probeKind || !chase) return;
+    if (chaseTimeline && chase.size <= chaseTimeline.total) return;
+    measuring = true;
+    try {
+        const total = chase.size;
+        let next;
+        if (chaseTimeline) {
+            next = await measureTail(tsUrl, controller.signal, total, chaseTimeline.pid, chaseTimeline.origin);
+            if (next && next.duration <= chaseTimeline.duration) {
+                chaseTimeline = {...chaseTimeline, total};
+                return;
+            }
+        } else {
+            next = await measureTimeline(tsUrl, controller.signal, total, decoder._player_video_pid());
+        }
+        if (!next || stopped) return;
+        chaseTimeline = next;
+        self.postMessage({type: 'timeline', timeline: next});
+    } catch {
+        // Measured again at the next status.
+    } finally {
+        measuring = false;
+    }
+}
+
+function fatal(error) {
+    if (stopped) return;
+    self.postMessage({type: 'error', message: error.message || String(error)});
+    stopped = true;
+    controller.abort();
+    wakeReaders();
+    if (!running) closeDecoder();
+}
+
 function outputCaption(pointer, size, pts) {
     if (!Number.isFinite(pts)) return;
     const data = decoder.HEAPU8.slice(pointer, pointer + size).buffer;
@@ -251,11 +433,12 @@ function outputCaption(pointer, size, pts) {
     transfers.push(data);
 }
 
-async function open({source, timeline, time, audioPid, live, probe: kind}) {
+async function open({source, timeline, time, audioPid, live, chase: chaseStatus, probe: kind}) {
     probeKind = kind;
     if (source instanceof Blob) {
         // A file chosen by the user: read through slice(), nothing is uploaded.
         if (live) throw new Error('選択したファイルは LIVE として開けません。');
+        if (chaseStatus) throw new Error('選択したファイルは追っかけ再生できません。');
         tsUrl = source;
     } else {
         tsUrl = new URL(source);
@@ -263,6 +446,15 @@ async function open({source, timeline, time, audioPid, live, probe: kind}) {
             !['http:', 'https:'].includes(tsUrl.protocol)) {
             throw new Error('このページと同じオリジンの TS URL を指定してください。');
         }
+    }
+    if (chaseStatus && !live) {
+        chaseUrl = new URL(chaseStatus);
+        if (chaseUrl.origin !== self.location.origin || chaseUrl.username || chaseUrl.password) {
+            throw new Error('このページと同じオリジンの録画状態 URL を指定してください。');
+        }
+        growingRange = true;
+        chaseTimeline = timeline;
+        void followChase();
     }
     if (timeline) {
         rangeTotal = timeline.total;
@@ -293,7 +485,10 @@ async function open({source, timeline, time, audioPid, live, probe: kind}) {
     self.postMessage({type: 'ready', pipeline: pipelineState(true), audioTracks, frameReservation: FRAME_RESERVATION});
     if (!live && !timeline && !probeKind) {
         const pid = decoder._player_video_pid();
+        measuring = Boolean(chaseUrl);
         measureTimeline(tsUrl, controller.signal, rangeTotal, pid).catch(() => null).then(result => {
+            measuring = false;
+            if (result) chaseTimeline = result;
             if (!stopped) self.postMessage({type: 'timeline', timeline: result});
         });
     }
@@ -312,6 +507,7 @@ self.onmessage = async ({data}) => {
     if (data.type === 'stop') {
         stopped = true;
         controller.abort();
+        wakeReaders();
         if (!running) closeDecoder();
         return;
     }

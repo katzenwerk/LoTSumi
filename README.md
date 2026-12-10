@@ -231,12 +231,32 @@ new DirectPlayback(canvas, {
 
 | API | 内容 |
 | --- | --- |
-| `load(url, startSeconds?)` | 録画の読み込み。開始位置を秒単位で指定可能 |
+| `load(url, startSeconds?, {chaseStatusUrl}?)` | 録画の読み込み。開始位置を秒単位で指定可能。`chaseStatusUrl` を渡すと追っかけ再生 |
 | `loadLive(url)` | LIVE の読み込み |
 | `play()` | 再生 |
 | `pause()` | 一時停止 |
 | `seek(seconds, audioPid?)` | 再生位置の変更。録画のみ。受け付けたかどうかを真偽値で返す |
 | `destroy()` | 再生の終了とリソースの解放。Worker の終了待ちがある場合は Promise を返す |
+
+### 追っかけ再生
+
+録画中で、ファイルがまだ伸びている TS を再生します。
+
+```js
+player.load('/api/recording/ID/chase.m2ts', 0, {
+    chaseStatusUrl: '/api/recording/ID/chase.json'
+});
+```
+
+- `chaseStatusUrl` は、`{size, complete, identity, recordingStart}` の JSON を返す URL です。2 秒ごとに問い合わせます。
+- TS の URL は、伸びたファイルの範囲を Range で返す必要があります（1 回の応答が要求より短くてもかまいません）。
+- 最初に得た `identity` と `recordingStart` を、両方の URL のクエリに付けて固定します。途中で別の録画ファイルに変わると、再接続のあとエラーになります。
+- 末尾に追いつくと、ファイルが伸びるのを待ってから続きを読みます。`duration` とシークできる範囲は、伸びに合わせて広がります（`durationchange`）。
+- `complete` が真で、サイズが 2 秒変わらなければ、末尾で普通に終わります（`ended`）。
+- 読み込みや状態の取得に失敗すると、再接続を続けます。30 秒続くとエラーになります。
+- `chase` イベントの `detail.phase` は `reading`（読み込み中）、`waiting`（伸びを待機中）、`reconnecting`（再接続中）のいずれかです。
+
+これらの形は Chinachu の chase API（mpeg2toh264 の追っかけ再生）と同じです。手元では `node tools/serve.mjs --chase 録画.ts` で、伸びる録画を模擬できます（デモの「入力」で「追っかけ」を選び、TS URL に `/chase.m2ts` を入力）。
 
 ### 再生状態
 
@@ -307,6 +327,7 @@ LoTSumi 自体は、字幕・文字スーパーを描画しません。
 | `renderingmodechange` | 描画方式の変更 |
 | `ended` | 再生終了 |
 | `status` | 状態通知（`detail` は文字列） |
+| `chase` | 追っかけ再生の状態（`detail.phase`、`detail.size`、`detail.complete`） |
 | `error` | エラー通知（`detail.error`） |
 
 ## 端末性能
@@ -321,15 +342,17 @@ LoTSumi 自体は、字幕・文字スーパーを描画しません。
 
 Android 端末については、十分な動作検証を行えていません。
 
-| 端末 | 1440×1080i | 1920×1080i | 1280×720p | 備考 |
-| --- | --- | --- | --- | --- |
-| iPhone 16 Plus | 再生可 | 再生可 | 未確認 | iOS 27.2 |
-| iPhone SE（第2世代） | 再生可 | 再生可 | 未確認 | iOS 18.5 |
-| iPad Air（第1世代） | 対象外 | 対象外 | 対象外 | 古い Safari のため |
+| 端末 | 1440×1080i | 1920×1080i | 備考 |
+| --- | --- | --- | --- |
+| iPhone 16 Plus | 再生可 | 再生可 | iOS 27.2 |
+| iPhone SE（第2世代） | 再生可 | 再生可 | iOS 18.5 |
+| iPad Air（第1世代） | 対象外 | 対象外 | 古い Safari のため |
+| FireTV Stick 4k MAX | 再生不可 | 再生不可 | スペック不足 |
 
 再生可否は、ブラウザのバージョン、端末の処理性能、映像ソースなどによって異なります。
 
 上記は再生可否の確認結果であり、CPU 使用率、フレームレート、消費電力などの定量的な性能評価は未実施です。
+
 
 ### 主な処理負荷
 

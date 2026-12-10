@@ -58,6 +58,17 @@ function formatTime(seconds) {
     return minutes < 60 ? `${minutes}:${remainder}` : `${Math.floor(minutes / 60)}:${pad(minutes % 60)}:${remainder}`;
 }
 
+const chaseLabels = {reading: '読み込み中', waiting: '録画の伸びを待機中', reconnecting: '再接続中…'};
+const chaseState = document.createElement('p');
+chaseState.id = 'chase-state';
+status.after(chaseState);
+
+function chaseStatusFor(url) {
+    const status = new URL(url);
+    status.pathname = status.pathname.replace(/\.[^./]*$/, '') + '.json';
+    return status.href;
+}
+
 function update() {
     const playback = session?.playback;
     const isLive = playback?.live ?? (mode.value === 'live');
@@ -171,6 +182,7 @@ function close() {
     if (!session) return;
     const {playback, captions, listeners} = session;
     session = undefined;
+    chaseState.textContent = '';
     listeners.abort();
     try {
         captions?.destroy();
@@ -211,7 +223,7 @@ function start() {
     let url;
     try {
         if (file) {
-            if (mode.value === 'live') throw new Error('選択したファイルは録画済みTSとして再生します。');
+            if (mode.value !== 'recorded') throw new Error('選択したファイルは録画済みTSとして再生します。');
             if (probeMode) throw new Error('計測モードはファイルでは使えません。URLを指定してください。');
         } else {
             url = new URL(source.value.trim(), document.baseURI);
@@ -255,10 +267,17 @@ function start() {
         listen('status', ({detail}) => { status.textContent = detail; });
         listen('renderingmodechange', ({detail}) => { renderingMode.value = renderingLabels[detail]; });
         listen('ended', () => { status.textContent = '再生が終了しました。'; });
+        // Chase playback: the status URL is the TS URL with a .json extension
+        // (tools/serve.mjs --chase serves both), as with Chinachu's chase API.
+        listen('chase', ({detail}) => {
+            chaseState.textContent = `追っかけ: ${chaseLabels[detail.phase] ?? detail.phase}` +
+                ` / ${(detail.size / 1024 ** 2).toFixed(1)} MiB${detail.complete ? '（録画終了）' : ''}`;
+        });
         listen('error', ({detail}) => reportError(detail.error));
 
         if (file) playback.load(file);
         else if (mode.value === 'live') playback.loadLive(url.href);
+        else if (mode.value === 'chase') playback.load(url.href, 0, {chaseStatusUrl: chaseStatusFor(url)});
         else playback.load(url.href);
         playback.play().catch(error => {
             if (session?.playback === playback) reportError(error);
