@@ -11,8 +11,17 @@ const LATE = 0.12;
 const VIDEO_LIMIT = 15;
 const VIDEO_BYTES = 46 * 1024 ** 2;
 const RECYCLE_LIMIT = 3;
+// Refreshes observed per load check, and the share of missed ones that counts as overload.
+const OVERLOAD_WINDOW = 180;
+const OVERLOAD_RATIO = 0.15;
 const LIVE_MAX_LAG_SECONDS = 3;
 const LIVE_RECONNECT_INTERVAL_MS = 30000;
+
+// Whether `frame` is the picture right after the one presented at `pts`.
+function isNextPicture(pts, frame) {
+    const delta = frame.pts - pts;
+    return delta >= frame.duration * 0.5 && delta <= frame.duration * 1.5;
+}
 
 function secondFieldPts(frame, next) {
     const delta = next ? next.pts - frame.pts : 0;
@@ -28,14 +37,16 @@ export class DirectPlayback extends EventTarget {
     #repeatPts;
     #renderingMode = null;
     #telecineDiagnostics = false;
+    #overload;
 
-    constructor(canvas, {inverseTelecine = false, telecineDiagnostics = false} = {}) {
+    constructor(canvas, {inverseTelecine = false, telecineDiagnostics = false, deinterlace = 'bob'} = {}) {
         super();
         const Audio = window.AudioContext || window.webkitAudioContext;
         if (!Audio || typeof Worker === 'undefined' || typeof WebAssembly === 'undefined') {
             throw new Error('FFmpeg 直接再生を利用できません。');
         }
         this.renderer = new VideoRenderer(canvas);
+        this.renderer.setDeinterlace(deinterlace);
         try {
             this.context = new Audio();
             this.gain = this.context.createGain();
@@ -67,6 +78,7 @@ export class DirectPlayback extends EventTarget {
     // Why inverse telecine locks end; undefined unless telecineDiagnostics was set.
     get telecineDiagnostics() { return this.#cadence?.diagnostics; }
     get chasing() { return Boolean(this.chaseStatusUrl); }
+    get deinterlace() { return this.renderer.deinterlace; }
     get hasPosition() { return Boolean(this.anchor) || this.lastPts !== undefined; }
     get captionTime() { return this.positioning ? this.captionStart : this.clockPts; }
 
@@ -173,6 +185,13 @@ export class DirectPlayback extends EventTarget {
         this.#repeatPts = undefined;
         this.#cadence = enabled ? this.#createCadence() : undefined;
         if (!enabled) this.renderer.releaseWeave();
+    }
+
+    /** 'adaptive' (motion-adaptive) or 'bob'. Applies from the next picture. */
+    setDeinterlace(mode) {
+        if (this.destroyed) return;
+        this.#overload = undefined;
+        this.renderer.setDeinterlace(mode === 'adaptive' ? 'adaptive' : 'bob');
     }
 
     #createCadence() {
@@ -684,8 +703,8 @@ export class DirectPlayback extends EventTarget {
     #videoTick = (now) => {
         if (this.paused || this.destroyed) return;
         try {
-            if (this.previousRaf !== undefined) {
-                const interval = now - this.previousRaf;
+            const interval = this.previousRaf === undefined ? undefined : now - this.previousRaf;
+            if (interval !== undefined) {
                 if (interval >= 4 && interval <= 35) {
                     const previous = this.refreshMs ?? interval;
                     // Limit the influence of a single missed refresh.
@@ -694,6 +713,7 @@ export class DirectPlayback extends EventTarget {
                 }
             }
             this.previousRaf = now;
+            this.#watchLoad(interval);
             if (this.anchor) {
                 const output = this.#outputPosition();
                 if (output >= this.anchor.time) {
@@ -705,6 +725,22 @@ export class DirectPlayback extends EventTarget {
             this.#fail(error);
         }
     };
+
+    // Motion-adaptive drawing costs more GPU time than bob. If refreshes are
+    // missed noticeably more often while it is used, return to bob for this
+    // instance ('deinterlacefallback'); setDeinterlace() can enable it again.
+    #watchLoad(interval) {
+        if (this.#renderingMode !== 'adaptive' || !(interval >= 4 && interval <= 100)) return;
+        const load = this.#overload ??= {ticks: 0, late: 0};
+        load.ticks++;
+        if (interval > (this.refreshMs ?? interval) * 1.6) load.late++;
+        if (load.ticks < OVERLOAD_WINDOW) return;
+        const overloaded = load.late > load.ticks * OVERLOAD_RATIO;
+        this.#overload = undefined;
+        if (!overloaded) return;
+        this.renderer.setDeinterlace('bob');
+        this.dispatchEvent(new CustomEvent('deinterlacefallback', {detail: {late: load.late, ticks: load.ticks}}));
+    }
 
     #filmPicture(queue, index) {
         if (!this.#cadence || this.renderer.weaveUnavailable) return null;
@@ -794,7 +830,8 @@ export class DirectPlayback extends EventTarget {
             queue.shift();
             const aspect = frame.width * frame.sar / frame.height;
             const resize = this.videoWidth !== frame.width || this.videoHeight !== frame.height || this.aspect !== aspect;
-            this.renderer.upload(frame);
+            const continuous = this.display !== undefined && isNextPicture(this.display.pts, frame);
+            this.renderer.upload(frame, continuous);
             this.videoWidth = frame.width;
             this.videoHeight = frame.height;
             this.aspect = aspect;
@@ -812,9 +849,10 @@ export class DirectPlayback extends EventTarget {
 
         const {first} = this.display;
         // A callback submits at most one field or progressive picture.
+        let mode = 'inverse-telecine';
         if (joined) this.renderer.drawJoined(joined, first);
-        else this.renderer.draw(film ? -1 : second ? 1 - first : first);
-        const mode = film ? 'inverse-telecine' : first < 0 ? 'progressive' : 'bob';
+        else if (film) this.renderer.draw(-1);
+        else mode = this.renderer.draw(second ? 1 - first : first, second);
         if (mode !== this.#renderingMode) {
             this.#renderingMode = mode;
             this.dispatchEvent(new CustomEvent('renderingmodechange', {detail: mode}));

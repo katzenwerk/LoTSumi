@@ -24,6 +24,7 @@ const channel = byId('channel');
 const channelControl = byId('channel-control');
 const captionToggle = byId('captions');
 const inverseTelecine = byId('inverse-telecine');
+const deinterlace = byId('deinterlace');
 const renderingMode = byId('rendering-mode');
 const fullscreen = byId('fullscreen');
 const status = byId('status');
@@ -40,6 +41,8 @@ const eventLog = byId('telecine-log');
 const params = new URLSearchParams(location.search);
 const ivtcDiagnostics = params.get('ivtc') === '1';
 if (ivtcDiagnostics) inverseTelecine.checked = true;
+// ?deint=bob starts with bob instead of motion-adaptive deinterlacing.
+if (params.get('deint') === 'bob') deinterlace.value = 'bob';
 const probeMode = PROBE_MODES.includes(params.get('mode')) ? params.get('mode') : undefined;
 const measure = params.get('stats') !== '0';
 
@@ -47,7 +50,7 @@ let session;
 let probe;
 let muted = false;
 let previewing = false;
-const renderingLabels = {progressive: '通常', bob: 'Bob', 'inverse-telecine': '逆テレシネ'};
+const renderingLabels = {progressive: '通常', bob: 'Bob', adaptive: '動き適応', 'inverse-telecine': '逆テレシネ'};
 
 function formatTime(seconds) {
     if (!Number.isFinite(seconds)) return '--:--';
@@ -248,7 +251,7 @@ function start() {
     }
 
     try {
-        const playback = new DirectPlayback(picture.querySelector('canvas'), {inverseTelecine: inverseTelecine.checked, telecineDiagnostics: ivtcDiagnostics});
+        const playback = new DirectPlayback(picture.querySelector('canvas'), {inverseTelecine: inverseTelecine.checked, telecineDiagnostics: ivtcDiagnostics, deinterlace: deinterlace.value});
         const listeners = new AbortController();
         session = {playback, listeners};
         if (ivtcDiagnostics) diagnosticsTimer = setInterval(showDiagnostics, 250);
@@ -267,6 +270,10 @@ function start() {
         listen('status', ({detail}) => { status.textContent = detail; });
         listen('renderingmodechange', ({detail}) => { renderingMode.value = renderingLabels[detail]; });
         listen('ended', () => { status.textContent = '再生が終了しました。'; });
+        listen('deinterlacefallback', () => {
+            deinterlace.value = 'bob';
+            status.textContent = '描画が間に合わないため、インターレース解除を Bob に切り替えました。';
+        });
         // Chase playback: the status URL is the TS URL with a .json extension
         // (tools/serve.mjs --chase serves both), as with Chinachu's chase API.
         listen('chase', ({detail}) => {
@@ -359,6 +366,7 @@ mute.addEventListener('click', () => { muted = !muted; updateVolume(); });
 volume.addEventListener('input', () => { muted = false; updateVolume(); });
 captionToggle.addEventListener('change', () => session?.captions.setEnabled(captionToggle.checked));
 inverseTelecine.addEventListener('change', () => session?.playback.setInverseTelecine(inverseTelecine.checked));
+deinterlace.addEventListener('change', () => session?.playback.setDeinterlace(deinterlace.value));
 
 // Fullscreen shows only the picture. The controls are an overlay that appears
 // on pointer or key activity and fades after a few seconds; the diagnostics
