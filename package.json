@@ -1,6 +1,6 @@
 {
   "name": "lotsumi",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "In-browser MPEG-2 TS playback (FFmpeg WASM decode, WebGL2 render) for Japanese digital broadcast recordings",
   "type": "module",
   "main": "index.js",
