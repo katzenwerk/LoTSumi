@@ -15,7 +15,8 @@
 // Usage:
 //   node tools/telecine-eval/eval.mjs --input FILE [--ss SEC] [--t SEC]
 //        [--idet FILE] [--size WxH] [--json OUT.json] [--dump OUT.tsv]
-//        [--splice-idet FILE] [--revs REV,REV] [--tmp DIR]
+//        [--splice-idet FILE] [--revs REV,REV] [--tmp DIR] [--hint film]
+//   --hint   telecine hint passed to every detector (older revisions ignore it).
 //   --revs   committed revisions of engine/telecine.js to evaluate (default
 //            HEAD); the working-tree file is always evaluated as "work".
 //   --idet   reuse an idet output made with the same -ss/-t; otherwise it is
@@ -94,7 +95,7 @@ async function load(name, source, dir) {
         }
     };
     const {TelecineDetector} = await import(pathToFileURL(file).href);
-    const det = new TelecineDetector();
+    const det = new TelecineDetector({hint: a.hint ?? null});
     det.enableDiagnostics?.();
     return {name, det, state, rows: []};
 }

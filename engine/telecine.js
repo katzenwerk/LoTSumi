@@ -8,6 +8,7 @@ const TOP = 1, BOTTOM = 2;
 
 // Rules and the evidence behind each value: docs/ivtc-spec.md.
 const LOCK_CONFIRMATIONS = 3;       // consistent repeats (both fields) that lock
+const FILM_LOCK_CONFIRMATIONS = 2;  // the same when the caller hints that the programme is film
 const CANDIDATE_TIMEOUT = 30;       // pictures after which an unconfirmed candidate is forgotten
 const SCORE_WINDOW = 20;            // pictures summed to restore a recently released phase
 const SCORE_MOTION_PICTURES = 3;    // combed pictures needed to trust those sums
@@ -155,6 +156,7 @@ export class TelecineDetector {
     #pattern;              // {top, bottom} of the held phase, undefined when unlocked
     #candidate = -1;
     #confirmations = 0;
+    #lockConfirmations = LOCK_CONFIRMATIONS;
     #sawTop = false;
     #sawBottom = false;
     #lastEvent = -Infinity;
@@ -169,6 +171,17 @@ export class TelecineDetector {
     #char = '|';
     #lastPts;
     #format;
+
+    // `hint`: 'film' when the caller knows the programme is likely 24-frame
+    // material (anime, cinema); null for the standard rules.
+    constructor({hint = null} = {}) {
+        this.setHint(hint);
+    }
+
+    // Takes effect from the next vote; a held lock is kept.
+    setHint(hint) {
+        this.#lockConfirmations = hint === 'film' ? FILM_LOCK_CONFIRMATIONS : LOCK_CONFIRMATIONS;
+    }
 
     // Opt-in diagnostics: counts and remembers why locks end. Nothing is
     // recorded unless this has been called.
@@ -302,7 +315,7 @@ export class TelecineDetector {
             this.#confirmations = 0;
             this.#sawTop = this.#sawBottom = false;
         }
-        if (this.#candidate >= 0 && this.#confirmations >= LOCK_CONFIRMATIONS && this.#sawTop && this.#sawBottom) {
+        if (this.#candidate >= 0 && this.#confirmations >= this.#lockConfirmations && this.#sawTop && this.#sawBottom) {
             this.#lock(this.#candidate, 'repeats');
         }
     }

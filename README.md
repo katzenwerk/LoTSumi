@@ -222,11 +222,14 @@ await player.play();
 ```js
 new DirectPlayback(canvas, {
     inverseTelecine: false,
+    telecineHint: null,
     deinterlace: 'bob'
 });
 ```
 
 `inverseTelecine` は自動逆テレシネを有効にするオプションです。既定では無効です。
+
+`telecineHint` は、番組が film 素材である可能性が高いことを伝えるヒントです。`'film'` を指定すると、逆テレシネが少ない根拠で周期を採用します。`null`（既定）では標準の規則で判定します。`'film'` 以外の値は `null` と同じに扱います。LoTSumi は TS からジャンルを読まないため、ジャンルの判定は呼び出し側で行います。全番組に付けると誤った採用が増えるため、アニメや映画など、可能性の高いジャンルの番組にだけ付けてください。根拠と評価は [docs/ivtc-spec.md](docs/ivtc-spec.md) の §4d にあります。
 
 `deinterlace` はインターレース解除の方式です。`'bob'`（フィールド内の補間）と `'adaptive'`（動き適応）を指定できます。現在の既定は `'bob'` です。
 
@@ -290,6 +293,8 @@ player.load('/api/recording/ID/chase.m2ts', 0, {
 | --- | --- |
 | `renderingMode` | 現在の描画方式 |
 | `setInverseTelecine(enabled)` | 自動逆テレシネの有効・無効 |
+| `telecineHint` | 指定中のヒント（`film` または `null`） |
+| `setTelecineHint(hint)` | ヒントの変更。ライブ再生で番組が替わったときなどに使う。次の判定から反映し、採用中の周期は保つ |
 | `deinterlace` | 指定中のインターレース解除の方式（`bob` または `adaptive`） |
 | `setDeinterlace(mode)` | インターレース解除の方式の変更 |
 

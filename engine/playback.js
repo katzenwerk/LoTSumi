@@ -37,9 +37,10 @@ export class DirectPlayback extends EventTarget {
     #repeatPts;
     #renderingMode = null;
     #telecineDiagnostics = false;
+    #telecineHint = null;
     #overload;
 
-    constructor(canvas, {inverseTelecine = false, telecineDiagnostics = false, deinterlace = 'bob'} = {}) {
+    constructor(canvas, {inverseTelecine = false, telecineDiagnostics = false, telecineHint = null, deinterlace = 'bob'} = {}) {
         super();
         const Audio = window.AudioContext || window.webkitAudioContext;
         if (!Audio || typeof Worker === 'undefined' || typeof WebAssembly === 'undefined') {
@@ -66,6 +67,7 @@ export class DirectPlayback extends EventTarget {
         this.generation = this.playAttempt = 0;
         this.lastTimeUpdate = -Infinity;
         this.#telecineDiagnostics = telecineDiagnostics;
+        this.#telecineHint = telecineHint === 'film' ? 'film' : null;
         if (inverseTelecine) this.#cadence = this.#createCadence();
         canvas.addEventListener('webglcontextlost', this.#contextLost);
         this.context.addEventListener('statechange', this.#audioStateChanged);
@@ -74,6 +76,7 @@ export class DirectPlayback extends EventTarget {
 
     get duration() { return this.timeline?.duration ?? NaN; }
     get inverseTelecine() { return Boolean(this.#cadence); }
+    get telecineHint() { return this.#telecineHint; }
     get renderingMode() { return this.#renderingMode; }
     // Why inverse telecine locks end; undefined unless telecineDiagnostics was set.
     get telecineDiagnostics() { return this.#cadence?.diagnostics; }
@@ -187,6 +190,17 @@ export class DirectPlayback extends EventTarget {
         if (!enabled) this.renderer.releaseWeave();
     }
 
+    /**
+     * 'film' when the programme is likely 24-frame material (anime, cinema):
+     * inverse telecine then locks on less evidence. null restores the standard
+     * rules. Kept across setInverseTelecine().
+     */
+    setTelecineHint(hint) {
+        if (this.destroyed) return;
+        this.#telecineHint = hint === 'film' ? 'film' : null;
+        this.#cadence?.setHint(this.#telecineHint);
+    }
+
     /** 'adaptive' (motion-adaptive) or 'bob'. Applies from the next picture. */
     setDeinterlace(mode) {
         if (this.destroyed) return;
@@ -195,7 +209,7 @@ export class DirectPlayback extends EventTarget {
     }
 
     #createCadence() {
-        const detector = new TelecineDetector();
+        const detector = new TelecineDetector({hint: this.#telecineHint});
         if (this.#telecineDiagnostics) detector.enableDiagnostics();
         return detector;
     }
