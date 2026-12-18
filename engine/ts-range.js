@@ -143,22 +143,35 @@ async function locateSeek(url, signal, timeline, time, preroll = SEEK_PREROLL) {
     if (target <= origin) return 0;
     let lower = {byte: 0, pts: origin};
     let upper = timeline.last;
-    const tried = new Set();
-    for (let attempt = 0; attempt < 8 && upper.pts > lower.pts; attempt++) {
-        const estimate = lower.byte + (upper.byte - lower.byte) * (target - lower.pts) / (upper.pts - lower.pts);
-        const byte = Math.max(0, Math.min(total - PROBE_BYTES, Math.round(estimate) - PROBE_BYTES / 2));
-        if (tried.has(byte)) break;
-        tried.add(byte);
-        const samples = await probe(url, signal, total, byte, pid, target);
-        if (!samples.length) break;
-        const previous = lower;
+    let halve = false;
+    for (let attempt = 0; attempt < 24 && upper.pts > lower.pts && target - lower.pts > 1; attempt++) {
+        const span = upper.byte - lower.byte;
+        if (span <= PROBE_BYTES) break;
+        // Interpolate, but bisect after a step that did not halve the range: the bit
+        // rate is uneven. The window ends before `upper`, so every step narrows it.
+        const estimate = halve ? lower.byte + span / 2
+            : lower.byte + span * (target - lower.pts) / (upper.pts - lower.pts);
+        const start = Math.max(lower.byte, Math.min(upper.byte - PROBE_BYTES, Math.round(estimate) - PROBE_BYTES / 2));
+        // One large picture can fill a window without a single PES header.
+        let samples = [];
+        for (let byte = start; byte < upper.byte && !samples.length; byte += PROBE_BYTES) {
+            samples = await probe(url, signal, total, byte, pid, target);
+        }
+        if (!samples.length) {
+            // No picture starts between `start` and `upper`.
+            upper = {byte: start, pts: upper.pts};
+            halve = true;
+            continue;
+        }
         for (const sample of samples) {
             if (sample.pts <= target && sample.byte > lower.byte) lower = sample;
             if (sample.pts > target && sample.byte < upper.byte) upper = sample;
         }
-        if (target - lower.pts <= 1 || (lower === previous && upper.byte - lower.byte <= PROBE_BYTES)) break;
+        halve = upper.byte - lower.byte > span / 2;
     }
-    if (target - lower.pts > 20) {
+    // Data in which the time jumps past `target` (reception lost while recording)
+    // has nothing at `target`: playback starts at what follows.
+    if (target - lower.pts > 20 && upper.byte - lower.byte > PROBE_BYTES * 2) {
         throw Object.assign(new Error('指定した再生位置の TS タイムスタンプを特定できませんでした。'), {recoverable: true});
     }
     return lower.byte;
