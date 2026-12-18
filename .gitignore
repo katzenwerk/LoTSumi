@@ -8,3 +8,6 @@ _site/
 *.tsv
 *.log
 .DS_Store
+
+# Local environment notes for Claude (hostnames, services, shares). Never commit.
+CLAUDE.local.md
