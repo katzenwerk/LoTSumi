@@ -16,6 +16,14 @@ const OVERLOAD_WINDOW = 180;
 const OVERLOAD_RATIO = 0.15;
 const LIVE_MAX_LAG_SECONDS = 3;
 const LIVE_RECONNECT_INTERVAL_MS = 30000;
+// Skipping past damaged data: the first skip, and the most one fault may grow to.
+const RECOVERY_STEP = 0.5;
+const RECOVERY_LIMIT = 32;
+
+// A fault in the recording's data. Playback that has started skips past it (see #recover).
+function dataError(message) {
+    return Object.assign(new Error(message), {recoverable: true});
+}
 
 // Whether `frame` is the picture right after the one presented at `pts`.
 function isNextPicture(pts, frame) {
@@ -39,6 +47,8 @@ export class DirectPlayback extends EventTarget {
     #telecineDiagnostics = false;
     #telecineHint = null;
     #overload;
+    #recovery;
+    #nextPreroll;
 
     constructor(canvas, {inverseTelecine = false, telecineDiagnostics = false, telecineHint = null, deinterlace = 'bob'} = {}) {
         super();
@@ -111,6 +121,8 @@ export class DirectPlayback extends EventTarget {
         this.chaseStatusUrl = chaseStatusUrl ? new URL(chaseStatusUrl, document.baseURI).href : undefined;
         this.chase = this.chaseStatusUrl ? {phase: 'reading', size: 0, complete: false} : undefined;
         this.live = false;
+        this.played = false;
+        this.#recovery = undefined;
         this.pendingStart = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : 0;
         this.#startSegment(0);
     }
@@ -166,6 +178,7 @@ export class DirectPlayback extends EventTarget {
     seek(seconds, audioPid = this.audioPid) {
         if (this.live || !Number.isFinite(seconds) || this.destroyed || this.failed ||
             (seconds > 0 && !this.timeline)) return false;
+        this.#finishRecovery(null);
         this.targetTime = Math.max(0, Math.min(seconds, this.timeline ? Math.max(0, this.duration - 0.25) : 0));
         this.captionStart = (this.timeline?.origin ?? 0) + Math.max(0, this.targetTime - 30) - 0.25;
         this.positioning = true;
@@ -237,6 +250,8 @@ export class DirectPlayback extends EventTarget {
 
     async #startSegment(time) {
         const generation = ++this.generation;
+        const preroll = this.#nextPreroll;
+        this.#nextPreroll = undefined;
         const closing = this.#releaseWorker();
         this.#stopNodes();
         this.ready = this.waiting = this.startedAudio = this.resumeQuickly = false;
@@ -265,7 +280,7 @@ export class DirectPlayback extends EventTarget {
             };
             worker.onerror = event => this.#fail(new Error(event.message || 'デコード Worker を実行できませんでした。'));
             worker.onmessageerror = () => this.#fail(new Error('デコード Worker の応答を読み取れませんでした。'));
-            worker.postMessage({type: 'start', source: this.url, timeline: this.timeline, time,
+            worker.postMessage({type: 'start', source: this.url, timeline: this.timeline, time, preroll,
                 audioPid: this.live ? undefined : this.audioPid, live: this.live, chase: this.chaseStatusUrl});
         } catch (error) {
             this.#fail(error);
@@ -275,7 +290,7 @@ export class DirectPlayback extends EventTarget {
     #handleWorker(data) {
         switch (data.type) {
         case 'error':
-            throw new Error(data.message);
+            throw data.recoverable ? dataError(data.message) : new Error(data.message);
         case 'timeline': {
             if (this.timelineKnown && this.chasing) {
                 // A growing recording: only a longer timeline replaces the known one.
@@ -365,10 +380,74 @@ export class DirectPlayback extends EventTarget {
 
     #fail(error) {
         if (this.failed || this.destroyed) return;
+        if (error?.recoverable && this.#recover(error)) return;
+        this.#finishRecovery(null);
         this.failed = true;
         this.pause();
         this.#releaseWorker();
         this.dispatchEvent(new CustomEvent('error', {detail: {error}}));
+    }
+
+    // Damaged data in a recording that has started playing: instead of stopping,
+    // open again just after the point decoding reached, reading nothing before
+    // it, so the damage is not read again. A fault that recurs before playback
+    // got past the last skip skips twice as far, up to RECOVERY_LIMIT seconds.
+    // When playback resumes, a 'warning' event reports {message, from, to}:
+    // the skipped range in seconds (`to` is null when the viewer seeks first).
+    #recover(error) {
+        if (this.live || !this.played || !this.timeline) return false;
+        const from = this.currentTime;
+        const reached = Math.max(from, this.#decodedTime());
+        const previous = this.#recovery;
+        const recurring = previous && (this.positioning || reached < previous.resumeAt + 2);
+        const step = recurring ? previous.step * 2 : RECOVERY_STEP;
+        if (step > RECOVERY_LIMIT) return false;
+        const recovery = {
+            message: error.message,
+            from: recurring ? previous.from : from,
+            resumeAt: (recurring ? previous.resumeAt : reached) + step,
+            step,
+        };
+        if (recovery.resumeAt >= this.duration - 0.25) {
+            // Past the end of a finished recording: it ends there.
+            if (this.chasing) return false;
+            this.#recovery = recovery;
+            this.#finishRecovery(this.duration);
+            this.#end();
+            return true;
+        }
+        // Set after seek(), which clears a recovery when the viewer seeks.
+        this.#recovery = undefined;
+        this.#nextPreroll = 0;
+        this.seek(recovery.resumeAt);
+        this.#recovery = recovery;
+        this.#setStatus('破損箇所を飛ばしています…');
+        return true;
+    }
+
+    #finishRecovery(to) {
+        const recovery = this.#recovery;
+        if (!recovery || recovery.reported) {
+            if (to === null) this.#recovery = undefined;
+            return;
+        }
+        recovery.reported = true;
+        if (to === null) this.#recovery = undefined;
+        this.dispatchEvent(new CustomEvent('warning', {detail: {message: recovery.message, from: recovery.from, to}}));
+    }
+
+    // The furthest timeline position decoded or queued for decoding.
+    #decodedTime() {
+        let pts = -Infinity;
+        for (const frame of this.video) pts = Math.max(pts, frame.pts);
+        const audio = this.audio.at(-1);
+        if (audio) pts = Math.max(pts, audio.pts + audio.duration);
+        if (Number.isFinite(this.pipeline?.nextVideo)) pts = Math.max(pts, this.pipeline.nextVideo);
+        if (!Number.isFinite(pts)) return 0;
+        const origin = this.timeline.origin;
+        const period = 2 ** 33 / 90000;
+        const time = pts - origin - Math.round((pts - origin) / period) * period;
+        return Math.max(0, Math.min(time, this.duration));
     }
 
     #visibilityChanged = () => { if (document.hidden) this.pause(); };
@@ -439,7 +518,7 @@ export class DirectPlayback extends EventTarget {
                     : -Infinity;
                 if (this.video[0].pts > audibleEnd + LATE) {
                     if (this.recoveredBackpressure) {
-                        throw new Error('映像の待機 PTS に音声時計が届かず、TS の読み取りも再開できませんでした。');
+                        throw dataError('映像の待機 PTS に音声時計が届かず、TS の読み取りも再開できませんでした。');
                     }
                     // No path can advance: this queue cannot present until
                     // audio advances, but the packet cap prevents more audio.
@@ -496,6 +575,7 @@ export class DirectPlayback extends EventTarget {
         this.scheduledEnd = time;
         this.audioRun = undefined;
         this.#setStatus('');
+        this.played = true;
         this.dispatchEvent(new Event('playing'));
     }
 
@@ -592,7 +672,7 @@ export class DirectPlayback extends EventTarget {
         if (this.positioning) {
             if (!this.video.length || !this.audio.length) {
                 if ((this.pipeline?.videoEof && !this.video.length) || (this.pipeline?.audioEof && !this.audio.length)) {
-                    throw new Error('指定した位置の映像と音声を読み込めませんでした。');
+                    throw dataError('指定した位置の映像と音声を読み込めませんでした。');
                 }
                 this.#request();
                 return;
@@ -605,6 +685,7 @@ export class DirectPlayback extends EventTarget {
             clearTimeout(this.startTimer);
             this.positioning = false;
             this.dispatchEvent(new Event('seeked'));
+            this.#finishRecovery(this.currentTime);
             this.#notifyTime();
             if (this.paused) this.#setStatus('');
         }
@@ -632,7 +713,7 @@ export class DirectPlayback extends EventTarget {
         }
         if (this.anchor && !this.drain) this.#scheduleAudio();
         if (!this.anchor && this.pipeline?.audioEof && !this.audio.length) {
-            throw new Error('同期に使える AAC 音声 PTS がありません。');
+            throw dataError('同期に使える AAC 音声 PTS がありません。');
         }
         this.#request();
     }
@@ -641,7 +722,7 @@ export class DirectPlayback extends EventTarget {
         const {firstVideoPts, videoEof, video} = this.pipeline;
         if (!Number.isFinite(firstVideoPts)) {
             if (videoEof) {
-                throw new Error('時刻のある正常な MPEG-2 キーフレームが見つかりませんでした。');
+                throw dataError('時刻のある正常な MPEG-2 キーフレームが見つかりませんでした。');
             }
             // Let demux continue if the initial PCM is full but more video
             // is needed to find a usable keyframe.

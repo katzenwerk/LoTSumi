@@ -173,7 +173,8 @@ function outputAudio(pts, left, right, samples, channels, rate) {
 
 function checked(result) {
     if (inputError) throw inputError;
-    if (result < 0) throw new Error(decoderError || `FFmpeg エラー (${result})`);
+    // A decoder failure comes from the recording's data; playback can skip past it.
+    if (result < 0) throw Object.assign(new Error(decoderError || `FFmpeg エラー (${result})`), {recoverable: true});
     return result;
 }
 
@@ -417,9 +418,13 @@ async function extendTimeline() {
     }
 }
 
+function postError(error) {
+    self.postMessage({type: 'error', message: error.message || String(error), recoverable: Boolean(error.recoverable)});
+}
+
 function fatal(error) {
     if (stopped) return;
-    self.postMessage({type: 'error', message: error.message || String(error)});
+    postError(error);
     stopped = true;
     controller.abort();
     wakeReaders();
@@ -433,7 +438,7 @@ function outputCaption(pointer, size, pts) {
     transfers.push(data);
 }
 
-async function open({source, timeline, time, audioPid, live, chase: chaseStatus, probe: kind}) {
+async function open({source, timeline, time, preroll, audioPid, live, chase: chaseStatus, probe: kind}) {
     probeKind = kind;
     if (source instanceof Blob) {
         // A file chosen by the user: read through slice(), nothing is uploaded.
@@ -460,7 +465,7 @@ async function open({source, timeline, time, audioPid, live, chase: chaseStatus,
         rangeTotal = timeline.total;
         targetPts = time > 0 ? timeline.origin + time : undefined;
         referencePts = timeline.origin + time;
-        rangeOffset = await locateSeek(tsUrl, controller.signal, timeline, time);
+        rangeOffset = await locateSeek(tsUrl, controller.signal, timeline, time, preroll);
     }
     const response = await fetch('./decoder.wasm', {signal: controller.signal, mode: 'same-origin', redirect: 'error'});
     if (!response.ok) throw new Error(`decoder.wasm を取得できません (HTTP ${response.status})。`);
@@ -517,7 +522,7 @@ self.onmessage = async ({data}) => {
         if (data.type === 'start') await open(data);
         if (data.type === 'pull') await pull(data);
     } catch (error) {
-        if (!stopped) self.postMessage({type: 'error', message: error.message || String(error)});
+        if (!stopped) postError(error);
         stopped = true;
         controller.abort();
     } finally {

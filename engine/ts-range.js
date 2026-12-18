@@ -135,9 +135,11 @@ async function measureTail(url, signal, total, pid, origin) {
     return duration > 0.04 ? {origin, last, total, pid, duration} : null;
 }
 
-async function locateSeek(url, signal, timeline, time) {
+// `preroll` seconds before `time` are read so that audio and the first keyframe are
+// ready at `time`; skipping past damaged data reads none, so the damage is not read again.
+async function locateSeek(url, signal, timeline, time, preroll = SEEK_PREROLL) {
     const {origin, total, pid} = timeline;
-    const target = origin + Math.max(0, time - SEEK_PREROLL);
+    const target = origin + Math.max(0, time - preroll);
     if (target <= origin) return 0;
     let lower = {byte: 0, pts: origin};
     let upper = timeline.last;
@@ -156,6 +158,8 @@ async function locateSeek(url, signal, timeline, time) {
         }
         if (target - lower.pts <= 1 || (lower === previous && upper.byte - lower.byte <= PROBE_BYTES)) break;
     }
-    if (target - lower.pts > 20) throw new Error('指定した再生位置の TS タイムスタンプを特定できませんでした。');
+    if (target - lower.pts > 20) {
+        throw Object.assign(new Error('指定した再生位置の TS タイムスタンプを特定できませんでした。'), {recoverable: true});
+    }
     return lower.byte;
 }
