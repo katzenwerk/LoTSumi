@@ -196,7 +196,7 @@ function pipelineState(includeStartup = false) {
     };
 }
 
-async function pull({slots, bytes, recycled, wantAudio, audioUrgent, playbackPts, resetVideo}) {
+async function pull({slots, bytes, recycled, wantAudio, audioUrgent, playbackPts, speed = 1, resetVideo}) {
     videoSlots = slots;
     videoBytes = bytes;
     for (const buffer of recycled) {
@@ -212,7 +212,7 @@ async function pull({slots, bytes, recycled, wantAudio, audioUrgent, playbackPts
         const videoRoom = probeKind === 'decode' ||
             (probeKind !== 'audio' && videoSlots > 0 && videoBytes >= FRAME_RESERVATION);
         const videoDue = !Number.isFinite(pipeline.nextVideo) ||
-            pipeline.nextVideo <= playbackPts + pipeline.videoLead;
+            pipeline.nextVideo <= playbackPts + pipeline.videoLead * speed;
         decoderError = undefined;
         let result;
         if (wantAudio && pipeline.audio) {

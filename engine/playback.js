@@ -1,5 +1,6 @@
 import { VideoRenderer } from './video.js';
 import { TelecineDetector } from './telecine.js';
+import { TimeStretch } from './time-stretch.js';
 
 const START_BUFFER = 0.27;
 const TARGET_BUFFER = 0.46;
@@ -19,6 +20,9 @@ const LIVE_RECONNECT_INTERVAL_MS = 30000;
 // Skipping past damaged data: the first skip, and the most one fault may grow to.
 const RECOVERY_STEP = 0.5;
 const RECOVERY_LIMIT = 32;
+// Playback speeds accepted by setPlaybackRate().
+const MIN_RATE = 0.5;
+const MAX_RATE = 2;
 
 // A fault in the recording's data. Playback that has started skips past it (see #recover).
 function dataError(message) {
@@ -49,6 +53,12 @@ export class DirectPlayback extends EventTarget {
     #overload;
     #recovery;
     #nextPreroll;
+    #speed = 1;
+    #stretch;
+    // Scheduled audio as {t0, t1, p0, p1}: output times and the media PTS they play.
+    #segments = [];
+    // PTS of the next PCM sample to schedule.
+    #fedEnd;
 
     constructor(canvas, {inverseTelecine = false, telecineDiagnostics = false, telecineHint = null, deinterlace = 'bob'} = {}) {
         super();
@@ -93,6 +103,7 @@ export class DirectPlayback extends EventTarget {
     get chasing() { return Boolean(this.chaseStatusUrl); }
     get deinterlace() { return this.renderer.deinterlace; }
     get hasPosition() { return Boolean(this.anchor) || this.lastPts !== undefined; }
+    get playbackRate() { return this.#speed; }
     get captionTime() { return this.positioning ? this.captionStart : this.clockPts; }
 
     get clockPts() {
@@ -128,6 +139,7 @@ export class DirectPlayback extends EventTarget {
     }
 
     loadLive(url) {
+        this.#speed = 1;
         this.url = new URL(url, document.baseURI).href;
         this.chaseStatusUrl = this.chase = undefined;
         this.live = true;
@@ -187,6 +199,18 @@ export class DirectPlayback extends EventTarget {
         this.dispatchEvent(new Event('seeking'));
         this.#notifyTime();
         this.#startSegment(this.targetTime);
+        return true;
+    }
+
+    // Plays faster or slower without changing pitch, from MIN_RATE to MAX_RATE;
+    // not for LIVE. Audio already scheduled, under half a second, keeps its speed.
+    setPlaybackRate(rate) {
+        if (this.live || !Number.isFinite(rate) || this.destroyed) return false;
+        const speed = Math.max(MIN_RATE, Math.min(MAX_RATE, rate));
+        if (speed !== this.#speed) {
+            this.#speed = speed;
+            this.dispatchEvent(new Event('ratechange'));
+        }
         return true;
     }
 
@@ -499,7 +523,7 @@ export class DirectPlayback extends EventTarget {
     #request() {
         if (!this.ready || this.pipeline.eof || this.waiting) return;
         const scheduled = this.#scheduledLead(this.context.currentTime);
-        const wantAudio = !this.pipeline.audioEof && scheduled + this.audioSeconds < TARGET_BUFFER;
+        const wantAudio = !this.pipeline.audioEof && scheduled + this.audioSeconds / this.#speed < TARGET_BUFFER;
 
         const slots = VIDEO_LIMIT - this.video.length;
         const bytes = VIDEO_BYTES - this.videoBytes;
@@ -509,13 +533,11 @@ export class DirectPlayback extends EventTarget {
         const playbackPts = this.anchor
             ? this.#videoPosition(this.outputTime)
             : Infinity;
-        const videoDue = !Number.isFinite(nextVideo) || nextVideo <= playbackPts + videoLead;
+        const videoDue = !Number.isFinite(nextVideo) || nextVideo <= playbackPts + videoLead * this.#speed;
         if (!(wantAudio && (audio || demux)) &&
             !(videoRoom && ((video && (videoDue || (audioUrgent && pressure))) || (!video && demux)))) {
             if (wantAudio && pressure && !videoRoom && !this.audio.length && this.video.length) {
-                const audibleEnd = this.anchor
-                    ? this.anchor.pts + Math.max(0, this.scheduledEnd - this.anchor.time)
-                    : -Infinity;
+                const audibleEnd = this.anchor ? this.#segments.at(-1)?.p1 ?? this.anchor.pts : -Infinity;
                 if (this.video[0].pts > audibleEnd + LATE) {
                     if (this.recoveredBackpressure) {
                         throw dataError('映像の待機 PTS に音声時計が届かず、TS の読み取りも再開できませんでした。');
@@ -536,13 +558,20 @@ export class DirectPlayback extends EventTarget {
         this.recycled = [];
         this.waiting = true;
         this.worker.postMessage({type: 'pull', slots, bytes, recycled, wantAudio, audioUrgent, playbackPts,
-            resetVideo: this.resetVideo}, recycled);
+            speed: this.#speed, resetVideo: this.resetVideo}, recycled);
         this.resetVideo = false;
     }
 
+    // The media PTS that output time `output` plays, from the scheduled audio.
     #videoPosition(output) {
-        const end = this.drain === 'end' ? output : Math.min(output, this.scheduledEnd);
-        return this.anchor.pts + (Math.max(end, this.anchor.time) - this.anchor.time);
+        const segments = this.#segments;
+        const last = segments.at(-1);
+        if (!last || output <= segments[0].t0) return segments[0]?.p0 ?? this.anchor.pts;
+        if (output >= last.t1) return last.p1 + (this.drain === 'end' ? (output - last.t1) * this.#speed : 0);
+        let i = segments.length - 1;
+        while (segments[i].t0 > output) i--;
+        const {t0, t1, p0, p1} = segments[i];
+        return p0 + (output - t0) * (p1 - p0) / (t1 - t0);
     }
 
     #scheduledLead(now) {
@@ -567,6 +596,9 @@ export class DirectPlayback extends EventTarget {
         const lead = this.resumeQuickly ? 0.02 : START_LEAD;
         const time = now + lead;
         this.anchor = {pts: this.audio[0].pts, time};
+        this.#fedEnd = this.anchor.pts;
+        this.#segments = [];
+        this.#stretch = undefined;
         if (this.live) {
             clearTimeout(this.startTimer);
             this.liveClock ??= {pts: this.anchor.pts, at: performance.now()};
@@ -605,7 +637,7 @@ export class DirectPlayback extends EventTarget {
             let epoch;
             for (const block of this.audio) {
                 if (blocks.length === AUDIO_GROUP || block.rate !== rate || block.channels !== channels) break;
-                const expected = this.anchor.pts + (this.scheduledEnd - this.anchor.time) + length / rate;
+                const expected = this.#fedEnd + length / rate;
                 let difference = block.pts - expected;
                 if (Math.abs(difference) > 0.16) {
                     const following = this.audio[blocks.length + 1];
@@ -621,7 +653,7 @@ export class DirectPlayback extends EventTarget {
                 const skip = Math.min(block.samples, Math.max(0, -correction));
                 const silence = Math.max(0, correction);
                 const added = silence + block.samples - skip;
-                if (blocks.length && added && lead + (length + added) / rate > TARGET_BUFFER) break;
+                if (blocks.length && added && lead + (length + added) / rate / this.#speed > TARGET_BUFFER) break;
                 blocks.push({block, skip, offset: length + silence});
                 consumedSeconds += block.duration;
                 length += added;
@@ -632,33 +664,59 @@ export class DirectPlayback extends EventTarget {
             }
 
             if (length) {
+                // Preserve delivered PCM if this task missed the render deadline.
+                if (this.scheduledEnd - context.currentTime <= 0) return;
                 const channelMode = channels === 2 ? this.channelMode : 'both';
                 const outputChannels = channelMode === 'both' ? channels : 1;
-                const buffer = context.createBuffer(outputChannels, length, rate);
+                let pcm = [];
                 for (let channel = 0; channel < outputChannels; channel++) {
-                    const target = buffer.getChannelData(channel);
+                    const target = new Float32Array(length);
                     for (const {block, skip, offset} of blocks) {
                         const at = (channelMode === 'right' ? 1 : channel) * block.samples;
                         target.set(block.pcm.subarray(at + skip, at + block.samples), offset);
                     }
+                    pcm.push(target);
                 }
-                // Preserve delivered PCM if this task missed the render deadline.
-                const remaining = this.scheduledEnd - context.currentTime;
-                if (remaining <= 0) return;
-                const node = context.createBufferSource();
-                node.buffer = buffer;
-                node.connect(this.gain);
-                this.nodes.add(node);
-                node.onended = () => {
-                    node.disconnect();
-                    this.nodes.delete(node);
-                };
-                node.start(this.scheduledEnd);
-                if (this.audioRun?.rate !== rate) {
-                    this.audioRun = {base: this.scheduledEnd, rate, samples: 0};
+                let output = length;
+                let from = this.#fedEnd;
+                let to = this.#fedEnd + length / rate;
+                if (this.#speed !== 1 || this.#stretch) {
+                    // Once used, the stretcher stays until audio restarts: it holds input not yet played.
+                    let stretch = this.#stretch;
+                    if (stretch?.channels !== outputChannels || stretch.sampleRate !== rate) {
+                        stretch = this.#stretch = new TimeStretch(outputChannels, rate);
+                        stretch.origin = this.#fedEnd;
+                    }
+                    stretch.rate = this.#speed;
+                    const stretched = stretch.push(pcm, length);
+                    pcm = stretched.pcm;
+                    output = stretched.samples;
+                    from = stretch.origin + stretched.from / rate;
+                    to = stretch.origin + stretched.to / rate;
                 }
-                this.audioRun.samples += length;
-                this.scheduledEnd = this.audioRun.base + this.audioRun.samples / rate;
+                this.#fedEnd += length / rate;
+                if (output) {
+                    const buffer = context.createBuffer(outputChannels, output, rate);
+                    for (let channel = 0; channel < outputChannels; channel++) buffer.getChannelData(channel).set(pcm[channel]);
+                    const node = context.createBufferSource();
+                    node.buffer = buffer;
+                    node.connect(this.gain);
+                    this.nodes.add(node);
+                    node.onended = () => {
+                        node.disconnect();
+                        this.nodes.delete(node);
+                    };
+                    node.start(this.scheduledEnd);
+                    if (this.audioRun?.rate !== rate) {
+                        this.audioRun = {base: this.scheduledEnd, rate, samples: 0};
+                    }
+                    const start = this.scheduledEnd;
+                    this.audioRun.samples += output;
+                    this.scheduledEnd = this.audioRun.base + this.audioRun.samples / rate;
+                    const segments = this.#segments;
+                    while (segments.length > 1 && segments[0].t1 < context.currentTime - 1) segments.shift();
+                    segments.push({t0: start, t1: this.scheduledEnd, p0: from, p1: to});
+                }
             }
             this.audio.splice(0, blocks.length);
             this.audioSeconds = Math.max(0, this.audioSeconds - consumedSeconds);

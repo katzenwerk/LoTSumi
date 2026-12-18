@@ -25,6 +25,7 @@ const channelControl = byId('channel-control');
 const captionToggle = byId('captions');
 const inverseTelecine = byId('inverse-telecine');
 const deinterlace = byId('deinterlace');
+const speed = byId('speed');
 const renderingMode = byId('rendering-mode');
 const fullscreen = byId('fullscreen');
 const status = byId('status');
@@ -260,6 +261,7 @@ function start() {
         session.captions.setEnabled(captionToggle.checked);
         playback.setVolume(volume.valueAsNumber, muted);
         playback.channelMode = channel.value;
+        playback.setPlaybackRate(Number(speed.value));
         for (const name of ['durationchange', 'timeupdate', 'play', 'pause', 'audiochannels']) listen(name, update);
         listen('resize', () => picture.style.setProperty('--picture-aspect', String(playback.aspect)));
         listen('audiotracks', () => {
@@ -367,6 +369,7 @@ volume.addEventListener('input', () => { muted = false; updateVolume(); });
 captionToggle.addEventListener('change', () => session?.captions.setEnabled(captionToggle.checked));
 inverseTelecine.addEventListener('change', () => session?.playback.setInverseTelecine(inverseTelecine.checked));
 deinterlace.addEventListener('change', () => session?.playback.setDeinterlace(deinterlace.value));
+speed.addEventListener('change', () => session?.playback.setPlaybackRate(Number(speed.value)));
 
 // Fullscreen shows only the picture. The controls are an overlay that appears
 // on pointer or key activity and fades after a few seconds; the diagnostics
