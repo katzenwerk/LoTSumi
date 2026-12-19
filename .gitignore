@@ -11,3 +11,6 @@ _site/
 
 # Local environment notes for Claude (hostnames, services, shares). Never commit.
 CLAUDE.local.md
+
+# Working instructions for Claude, kept out of the repository.
+CLAUDE.md
